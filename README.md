@@ -1,6 +1,8 @@
 # Android Desktop Touchpad
 
-A Samsung DeX-style phone touchpad and native Gboard text-input bridge for **Android Desktop Mode** on connected external displays — requiring **no Root, no ADB, and no Shizuku**.
+A Samsung DeX-style phone trackpad for **Android Desktop Mode** on connected external displays — requiring **no Root, no ADB, and no Shizuku**.
+
+The **primary purpose** of this app is to provide a responsive, full-gesture **trackpad and desktop pointer** for Android Desktop Mode. An on-phone Gboard text-input relay is also included as an **optional convenience feature** when a physical keyboard is not at hand.
 
 > **Note**: Everything in this repository (source code, resources, icons, and documentation) was generated with **Gemini 4 Carbon**.
 
@@ -8,7 +10,7 @@ A Samsung DeX-style phone touchpad and native Gboard text-input bridge for **And
 
 ## Features
 
-### Desktop Trackpad & Pointer
+### Desktop Trackpad & Pointer (Core Feature)
 - **Android 14+ Full AOSP Vector Cursor Set**: Automatically detects connected secondary displays (`DisplayManager`) and renders the complete 25-icon AOSP desktop vector cursor set (`WindowManager.LayoutParams.TYPE_ACCESSIBILITY_OVERLAY`) via `CursorOverlayManager`, dynamically switching across arrow, hand, text/vertical-text I-beams, grab/grabbing hands, copy/alias/no-drop badges, help, animated wait spinner, cell/crosshair, zoom in/out, all-scroll, context menu, stylus handwriting, spot hover/touch/anchor, and horizontal/vertical/diagonal freeform window resize cursors with exact AOSP hotspot alignment.
 - **Multi-Touch Gestures, Action Bar & Persistent Options**:
   - **1-finger move & tap**: DeX-style velocity-accelerated pointer movement and left-click on the external screen, with an adjustable **Pointer Sensitivity** slider (`0.5×`–`3.5×`).
@@ -18,22 +20,27 @@ A Samsung DeX-style phone touchpad and native Gboard text-input bridge for **And
   - **2-finger tap / Right Click**: Secondary / right click at the cursor position via 2-finger tap or the **Right Click** button.
   - **External-Only Navigation & 3-Finger Gestures**: **Back** and **Home** buttons plus **3-finger tap** (Back), **3-finger swipe down** (Home), and **3-finger swipe up** (App Switcher) target only the external display without minimizing the phone touchpad app. Includes a **3-Finger Gestures** toggle in **Options**, with all preferences persisted via `SharedPreferences`.
 - **OLED Dim Theme**: Pure-black low-luminance OLED interface with quick **Center** and **Options** controls in the status header and `FLAG_KEEP_SCREEN_ON` active while an external display is connected.
-- **Plug-and-Play Display Lifecycle & Safe Unplug Exit**:
+- **Plug-and-Play Display Lifecycle & Lock-Screen Safe Cleanup**:
   - Supports opening the app **before or after** connecting a USB-C / HDMI / wireless display (gracefully handling HDMI/DisplayPort link-training blanking and Mirror → Desktop display transitions).
-  - Automatically detaches the external overlay, restores normal phone window focusability and soft-keyboard mode (`SHOW_MODE_AUTO`), returns focus to the phone Home screen, and closes the app (`finishAndRemoveTask()`) when the external display is unplugged so phone lockscreen / Keyguard behavior is never disrupted.
+  - Never sets `WindowManager.LayoutParams.FLAG_NOT_FOCUSABLE` on `MainActivity`'s phone window (which on Pixel / Android 15+ can corrupt `WindowManagerService` / `InputDispatcher` Keyguard transitions and leave the lock screen unresponsive to touch until reboot). Instead, `MainActivity` keeps standard window focusability, suspends desktop overlays/accessibility flags immediately on screen-off or Keyguard lock, and cleanly closes via `finishAndRemoveTask()` when unplugged.
+  - **Accepted Tradeoff**: Because `MainActivity` remains focusable on a single-global-focus Android system (`config_perDisplayFocusEnabled = false`), touching the phone trackpad shifts global window focus to the phone while moving the cursor—causing external windows to appear unfocused (dimmed titlebars, hidden text carets, or auto-closing focus-sensitive popups/menus, and routing physical keyboard input to the phone until you click back into the external window). This minor focus shift is accepted to guarantee 100% reliable phone lock-screen stability.
 
-### Native Phone Keyboard Input for External Display
+### Phone Keyboard Relay for External Display (Optional Convenience Feature)
+> Designed as a handy bonus feature for quick text entry when using Desktop Mode without a physical keyboard, within unprivileged Android Accessibility / IME boundaries.
 - **Full Native Gboard Support**: Type uninterrupted in **any language** (English, CJK composition, emojis, swipe typing, voice dictation, clipboard) on your phone and send directly into your selected text box on the external monitor.
 - **Text-Cursor Click & Manual Activation**: Automatically opens on your phone when you click with a text-editing cursor (`TEXT` / `VERTICAL_TEXT` I-beam), or manually anytime via **Keyboard** — without popping up on regular arrow/hand clicks.
 - **External Onscreen Keyboard Suppression**: Automatically suppresses the onscreen soft keyboard on the external display (`SoftKeyboardController.SHOW_MODE_HIDDEN`) while letting Gboard run on the phone when requested.
-- **Persistent Session Controls**:
-  - **Insert**: Commits your typed text into the selected external text box (appending cleanly across consecutive inserts) and automatically keeps/restores Gboard open on the phone.
+- **Persistent Session Controls & Layout Stability**:
+  - **Insert**: Commits your typed text into the selected external text box (appending cleanly across consecutive inserts) while keeping your keyboard session active.
   - **Insert + Enter**: Inserts text, submits Enter/Search on single-line fields (or appends a `\n` newline in multi-line editors), and closes the phone keyboard.
   - **Clear**: Clears unsubmitted draft text in the phone input bar first; when empty, clears all text in the selected external text box.
   - **⌫ (Backspace)**: Deletes draft characters locally or deletes characters inside the external text box when the draft bar is empty.
+  - **Fixed Keyboard-Height Offset & "Tap to show Gboard" Slot**: Keeps UI elements anchored at Gboard's height throughout an active text session so buttons never jump when Gboard hides, and shows a clickable **"Tap to show Gboard"** slot whenever Gboard is dismissed by an external focus shift.
   - **Hide / Gboard Downward Arrow**: Closes cleanly via **Insert + Enter**, **Hide**, toggling **Keyboard**, system Back, or Gboard's bottom-left downward hide button (`WindowInsets.isImeVisible`).
 
-> **Note on Multi-Display IME Focus**: Because standard Android phones enforce a single global focused window across displays (`config_perDisplayFocusEnabled = false`), committing actions (**Insert**, external **Clear** / **⌫**) into external surfaces that require active IME focus briefly shifts focus to the external display and immediately restores focus to the phone, causing Gboard to briefly dip and reopen while keeping your keyboard session active.
+> **Note on Multi-Display IME Focus & Workaround**: Because standard Android phones enforce single global IME/window focus across displays (`config_perDisplayFocusEnabled = false`), sending **Insert**, **Clear**, or **⌫** to external editors that require an active `InputConnection` (such as web inputs in Chrome) shifts focus to the external display (`SHOW_MODE_HIDDEN` blocks any external onscreen keyboard) and causes Gboard on the phone to hide until the phone screen is touched again. To prevent UI disruption:
+> 1. **Fixed Keyboard Offset**: All touchpad and relay controls remain offset by Gboard's measured height (persisted across sessions and shared across portrait and rotated touchpad modes) so buttons never shift under your thumb when Gboard appears or disappears.
+> 2. **"Tap to show Gboard" Slot**: When Gboard hides during an active text session, the reserved keyboard space displays **"Tap to show Gboard"** — tapping anywhere in that slot (or on the relay input bar) gives `MainActivity` a physical touch event on the phone display and immediately brings Gboard back up.
 
 See [`docs/EXTERNAL_KEYBOARD_INPUT.md`](docs/EXTERNAL_KEYBOARD_INPUT.md) for detailed architecture and platform notes.
 
