@@ -25,6 +25,7 @@ import androidx.lifecycle.Lifecycle
 import androidx.compose.foundation.BorderStroke
 import androidx.compose.foundation.background
 import androidx.compose.foundation.border
+import androidx.compose.foundation.clickable
 import androidx.compose.foundation.gestures.awaitEachGesture
 import androidx.compose.foundation.gestures.awaitFirstDown
 import androidx.compose.foundation.layout.Arrangement
@@ -34,12 +35,16 @@ import androidx.compose.foundation.layout.Column
 import androidx.compose.foundation.layout.PaddingValues
 import androidx.compose.foundation.layout.Row
 import androidx.compose.foundation.layout.Spacer
+import androidx.compose.foundation.layout.WindowInsets
+import androidx.compose.foundation.layout.displayCutout
 import androidx.compose.foundation.layout.fillMaxSize
 import androidx.compose.foundation.layout.fillMaxWidth
 import androidx.compose.foundation.layout.height
+import androidx.compose.foundation.layout.ime
 import androidx.compose.foundation.layout.padding
-import androidx.compose.foundation.layout.safeDrawingPadding
 import androidx.compose.foundation.layout.size
+import androidx.compose.foundation.layout.systemBars
+import androidx.compose.foundation.layout.union
 import androidx.compose.foundation.shape.RoundedCornerShape
 import androidx.compose.material3.Button
 import androidx.compose.material3.ButtonDefaults
@@ -60,6 +65,7 @@ import androidx.compose.runtime.LaunchedEffect
 import androidx.compose.runtime.collectAsState
 import androidx.compose.runtime.getValue
 import androidx.compose.runtime.mutableFloatStateOf
+import androidx.compose.runtime.mutableIntStateOf
 import androidx.compose.runtime.mutableLongStateOf
 import androidx.compose.runtime.mutableStateOf
 import androidx.compose.runtime.remember
@@ -74,8 +80,11 @@ import androidx.compose.ui.hapticfeedback.HapticFeedbackType
 import androidx.compose.ui.input.pointer.PointerEventPass
 import androidx.compose.ui.input.pointer.pointerInput
 import androidx.compose.ui.layout.layout
+import androidx.compose.ui.platform.LocalDensity
 import androidx.compose.ui.platform.LocalHapticFeedback
+import androidx.compose.ui.platform.LocalLayoutDirection
 import androidx.compose.ui.platform.LocalView
+import androidx.compose.ui.platform.LocalWindowInfo
 import androidx.compose.ui.res.painterResource
 import androidx.compose.ui.res.stringResource
 import androidx.compose.ui.text.font.FontWeight
@@ -91,7 +100,10 @@ import com.example.desktoptouchpad.ui.PhoneKeyboardRelayBar
 import com.example.desktoptouchpad.ui.ProminentDisclosureDialog
 import kotlin.math.abs
 import kotlin.math.hypot
+import kotlin.math.roundToInt
 import kotlin.math.roundToLong
+import kotlin.time.Duration.Companion.milliseconds
+import kotlinx.coroutines.delay
 
 private val OledDimColorScheme = darkColorScheme(
     primary = Color(0xFF89B4FA),
@@ -113,52 +125,10 @@ class MainActivity : ComponentActivity() {
 
     private var desiredKeepScreenOn: Boolean = false
     private var isActivityStarted: Boolean = false
-    private var isUnplugExitArmed: Boolean = false
-    private var isUnplugConfirmationPending: Boolean = false
-    private var pendingExitAfterUnlock: Boolean = false
-    private var isExitingFromUnplug: Boolean = false
     private var isScreenReceiverRegistered: Boolean = false
 
-    private val armUnplugExitRunnable = Runnable {
-        if (!isDestroyed && !isFinishing &&
-            CursorOverlayManager.hasConnectedExternalDisplay(displayManager)
-        ) {
-            isUnplugExitArmed = true
-        }
-    }
-
-    private val confirmUnplugExitRunnable = Runnable {
-        isUnplugConfirmationPending = false
-        if (isDestroyed || isFinishing) return@Runnable
-        if (CursorOverlayManager.hasConnectedExternalDisplay(displayManager)) {
-            pendingExitAfterUnlock = false
-            syncKeepScreenOnFlag()
-            scheduleArmUnplugExitIfNeeded()
-        } else if (isUnplugExitArmed) {
-            exitAppOnDisplayUnplugged()
-        }
-    }
-
-    private val deferredPostUnlockExitRunnable = Runnable {
-        if (isDestroyed || isFinishing || !pendingExitAfterUnlock) return@Runnable
-        if (CursorOverlayManager.hasConnectedExternalDisplay(displayManager)) {
-            pendingExitAfterUnlock = false
-            if (isActivityStarted && isPhoneInteractiveAndUnlocked()) {
-                TouchpadAccessibilityService.setMainActivityStarted(true)
-                syncKeepScreenOnFlag()
-            }
-            return@Runnable
-        }
-        if (isPhoneInteractiveAndUnlocked()) {
-            pendingExitAfterUnlock = false
-            exitAppOnDisplayUnplugged()
-        }
-    }
-
     private val deferredPostUnlockResumeRunnable = Runnable {
-        if (isDestroyed || isFinishing || isExitingFromUnplug || pendingExitAfterUnlock) {
-            return@Runnable
-        }
+        if (isDestroyed || isFinishing) return@Runnable
         if (isActivityStarted &&
             lifecycle.currentState.isAtLeast(Lifecycle.State.RESUMED) &&
             isPhoneInteractiveAndUnlocked()
@@ -169,13 +139,13 @@ class MainActivity : ComponentActivity() {
     }
 
     private val serviceUnplugCallback: () -> Unit = {
-        onPotentialExternalDisplayUnplugged()
+        onExternalDisplayDisconnected()
     }
 
     private val displayListener = object : DisplayManager.DisplayListener {
         override fun onDisplayAdded(displayId: Int) {
             if (CursorOverlayManager.hasConnectedExternalDisplay(displayManager)) {
-                onExternalDisplayDetected()
+                syncKeepScreenOnFlag()
             }
         }
 
@@ -183,13 +153,13 @@ class MainActivity : ComponentActivity() {
             if (displayId != Display.DEFAULT_DISPLAY &&
                 !CursorOverlayManager.hasConnectedExternalDisplay(displayManager)
             ) {
-                onPotentialExternalDisplayUnplugged()
+                onExternalDisplayDisconnected()
             }
         }
 
         override fun onDisplayChanged(displayId: Int) {
             if (CursorOverlayManager.hasConnectedExternalDisplay(displayManager)) {
-                onExternalDisplayDetected()
+                syncKeepScreenOnFlag()
             }
         }
     }
@@ -201,13 +171,7 @@ class MainActivity : ComponentActivity() {
                     suspendForLockOrSleep()
                 }
                 Intent.ACTION_USER_PRESENT -> {
-                    if (pendingExitAfterUnlock) {
-                        mainHandler.removeCallbacks(deferredPostUnlockExitRunnable)
-                        mainHandler.postDelayed(
-                            deferredPostUnlockExitRunnable,
-                            POST_UNLOCK_EXIT_DELAY_MS,
-                        )
-                    } else if (isActivityStarted) {
+                    if (isActivityStarted) {
                         mainHandler.removeCallbacks(deferredPostUnlockResumeRunnable)
                         mainHandler.postDelayed(
                             deferredPostUnlockResumeRunnable,
@@ -236,16 +200,6 @@ class MainActivity : ComponentActivity() {
 
     private fun suspendForLockOrSleep() {
         mainHandler.removeCallbacks(deferredPostUnlockResumeRunnable)
-        mainHandler.removeCallbacks(deferredPostUnlockExitRunnable)
-        if (isUnplugConfirmationPending) {
-            isUnplugConfirmationPending = false
-            mainHandler.removeCallbacks(confirmUnplugExitRunnable)
-            if (isUnplugExitArmed &&
-                !CursorOverlayManager.hasConnectedExternalDisplay(displayManager)
-            ) {
-                pendingExitAfterUnlock = true
-            }
-        }
         restoreNormalPhoneWindowFlags()
         hidePhoneSoftInput()
         TouchpadAccessibilityService.instance?.dismissKeyboardSession()
@@ -256,17 +210,7 @@ class MainActivity : ComponentActivity() {
         super.onStart()
         isActivityStarted = true
 
-        if (CursorOverlayManager.hasConnectedExternalDisplay(displayManager)) {
-            onExternalDisplayDetected()
-        } else if (isUnplugExitArmed) {
-            if (isPhoneInteractiveAndUnlocked()) {
-                onPotentialExternalDisplayUnplugged()
-            } else {
-                pendingExitAfterUnlock = true
-            }
-        }
-
-        if (isPhoneInteractiveAndUnlocked() && !pendingExitAfterUnlock && !isExitingFromUnplug) {
+        if (isPhoneInteractiveAndUnlocked()) {
             TouchpadAccessibilityService.setMainActivityStarted(true)
             syncKeepScreenOnFlag()
         } else {
@@ -277,22 +221,6 @@ class MainActivity : ComponentActivity() {
 
     override fun onResume() {
         super.onResume()
-        if (isExitingFromUnplug) return
-
-        if (pendingExitAfterUnlock) {
-            if (CursorOverlayManager.hasConnectedExternalDisplay(displayManager)) {
-                pendingExitAfterUnlock = false
-            } else if (isPhoneInteractiveAndUnlocked()) {
-                mainHandler.removeCallbacks(deferredPostUnlockExitRunnable)
-                mainHandler.postDelayed(
-                    deferredPostUnlockExitRunnable,
-                    POST_UNLOCK_EXIT_DELAY_MS,
-                )
-                return
-            } else {
-                return
-            }
-        }
 
         if (isPhoneInteractiveAndUnlocked()) {
             TouchpadAccessibilityService.setMainActivityStarted(true)
@@ -323,9 +251,6 @@ class MainActivity : ComponentActivity() {
     }
 
     override fun onDestroy() {
-        mainHandler.removeCallbacks(armUnplugExitRunnable)
-        mainHandler.removeCallbacks(confirmUnplugExitRunnable)
-        mainHandler.removeCallbacks(deferredPostUnlockExitRunnable)
         mainHandler.removeCallbacks(deferredPostUnlockResumeRunnable)
         if (::displayManager.isInitialized) {
             runCatching { displayManager.unregisterDisplayListener(displayListener) }
@@ -364,13 +289,6 @@ class MainActivity : ComponentActivity() {
         gestureController.attachContext(this)
 
         displayManager = getSystemService(DisplayManager::class.java)
-        if (CursorOverlayManager.findExternalDisplay(displayManager) != null) {
-            // Display was already active before opening the app.
-            isUnplugExitArmed = true
-        } else if (CursorOverlayManager.hasConnectedExternalDisplay(displayManager)) {
-            scheduleArmUnplugExitIfNeeded()
-        }
-
         displayManager.registerDisplayListener(displayListener, mainHandler)
         TouchpadAccessibilityService.onExternalDisplayUnpluggedListener = serviceUnplugCallback
 
@@ -385,9 +303,6 @@ class MainActivity : ComponentActivity() {
             MaterialTheme(colorScheme = OledDimColorScheme) {
                 TouchpadScreen(
                     gestureController = gestureController,
-                    onExternalDisplayConnected = {
-                        onExternalDisplayDetected()
-                    },
                     onSetKeepScreenOn = { keepOn ->
                         desiredKeepScreenOn = keepOn
                         syncKeepScreenOnFlag()
@@ -409,50 +324,15 @@ class MainActivity : ComponentActivity() {
         }
     }
 
-    private fun onExternalDisplayDetected() {
-        if (isExitingFromUnplug) return
-        pendingExitAfterUnlock = false
-        mainHandler.removeCallbacks(deferredPostUnlockExitRunnable)
-        if (isUnplugConfirmationPending) {
-            isUnplugConfirmationPending = false
-            mainHandler.removeCallbacks(confirmUnplugExitRunnable)
-        }
-        syncKeepScreenOnFlag()
-        scheduleArmUnplugExitIfNeeded()
-    }
-
-    private fun scheduleArmUnplugExitIfNeeded() {
-        if (isUnplugExitArmed) return
-        mainHandler.removeCallbacks(armUnplugExitRunnable)
-        mainHandler.postDelayed(armUnplugExitRunnable, UNPLUG_ARM_STABILIZE_MS)
-    }
-
-    private fun onPotentialExternalDisplayUnplugged() {
-        mainHandler.removeCallbacks(armUnplugExitRunnable)
-        if (!isUnplugExitArmed || isExitingFromUnplug) return
+    private fun onExternalDisplayDisconnected() {
         if (CursorOverlayManager.hasConnectedExternalDisplay(displayManager)) return
-
         restoreNormalPhoneWindowFlags()
         hidePhoneSoftInput()
         TouchpadAccessibilityService.instance?.dismissKeyboardSession()
         TouchpadAccessibilityService.instance?.syncSoftKeyboardMode()
-
-        if (!isPhoneInteractiveAndUnlocked()) {
-            isUnplugConfirmationPending = false
-            mainHandler.removeCallbacks(confirmUnplugExitRunnable)
-            pendingExitAfterUnlock = true
-            TouchpadAccessibilityService.setMainActivityStarted(false)
-            return
-        }
-
-        // Confirm after a short debounce that no Desktop Mode replacement display appeared.
-        isUnplugConfirmationPending = true
-        mainHandler.removeCallbacks(confirmUnplugExitRunnable)
-        mainHandler.postDelayed(confirmUnplugExitRunnable, UNPLUG_CONFIRM_DELAY_MS)
     }
 
     private fun applyKeepScreenOn(keepOn: Boolean) {
-        if (isExitingFromUnplug && keepOn) return
         if (keepOn) {
             window.addFlags(WindowManager.LayoutParams.FLAG_KEEP_SCREEN_ON)
         } else {
@@ -465,56 +345,14 @@ class MainActivity : ComponentActivity() {
     }
 
     private fun syncKeepScreenOnFlag() {
-        if (isExitingFromUnplug ||
-            isUnplugConfirmationPending ||
-            pendingExitAfterUnlock ||
-            !isActivityStarted ||
-            !isPhoneInteractiveAndUnlocked()
-        ) {
+        if (!isActivityStarted || !isPhoneInteractiveAndUnlocked()) {
             restoreNormalPhoneWindowFlags()
             return
         }
         applyKeepScreenOn(desiredKeepScreenOn)
     }
 
-    private fun exitAppOnDisplayUnplugged() {
-        if (isExitingFromUnplug || isFinishing || isDestroyed) return
-
-        restoreNormalPhoneWindowFlags()
-        hidePhoneSoftInput()
-        TouchpadAccessibilityService.instance?.dismissKeyboardSession()
-        TouchpadAccessibilityService.setMainActivityStarted(false)
-        TouchpadAccessibilityService.notifyExternalDisplayUnplugged()
-
-        // Never finish or manipulate tasks while the phone is asleep or Keyguard is showing,
-        // so ShellTransitions / KeyguardTransitionHandler is never interrupted.
-        if (!isPhoneInteractiveAndUnlocked()) {
-            isUnplugConfirmationPending = false
-            pendingExitAfterUnlock = true
-            return
-        }
-
-        isExitingFromUnplug = true
-        isUnplugConfirmationPending = false
-        pendingExitAfterUnlock = false
-        mainHandler.removeCallbacks(armUnplugExitRunnable)
-        mainHandler.removeCallbacks(confirmUnplugExitRunnable)
-        mainHandler.removeCallbacks(deferredPostUnlockExitRunnable)
-        isActivityStarted = false
-
-        finishAndRemoveTask()
-    }
-
     companion object {
-        /** Stabilization window after plugging in before unplug-to-exit is armed. */
-        private const val UNPLUG_ARM_STABILIZE_MS = 1800L
-
-        /** Debounce window to ignore transient Mirror -> Desktop display swaps while connected. */
-        private const val UNPLUG_CONFIRM_DELAY_MS = 650L
-
-        /** Post-unlock settle delay before auto-closing an unplugged session. */
-        private const val POST_UNLOCK_EXIT_DELAY_MS = 320L
-
         /** Post-unlock settle delay before re-activating Desktop Mode session state. */
         private const val POST_UNLOCK_RESUME_SETTLE_MS = 240L
     }
@@ -523,7 +361,6 @@ class MainActivity : ComponentActivity() {
 @Composable
 fun TouchpadScreen(
     gestureController: GestureController,
-    onExternalDisplayConnected: () -> Unit,
     onSetKeepScreenOn: (Boolean) -> Unit,
     onOpenSettings: () -> Unit,
     onSetPortraitOrientationLock: (Boolean) -> Unit = {}
@@ -532,12 +369,6 @@ fun TouchpadScreen(
     val externalDisplay by TouchpadAccessibilityService.externalDisplay.collectAsState()
     val isDragging by TouchpadAccessibilityService.isDragging.collectAsState()
     val textSession by TouchpadAccessibilityService.textSession.collectAsState()
-
-    LaunchedEffect(externalDisplay) {
-        if (externalDisplay != null) {
-            onExternalDisplayConnected()
-        }
-    }
 
     var showDisclosure by remember { mutableStateOf(false) }
     var showOptions by remember { mutableStateOf(false) }
@@ -569,100 +400,200 @@ fun TouchpadScreen(
         }
     }
 
+    val density = LocalDensity.current
+    val layoutDirection = LocalLayoutDirection.current
+    val windowSize = LocalWindowInfo.current.containerSize
+    val rootView = LocalView.current
+
+    val nonImeSafeInsets = WindowInsets.systemBars.union(WindowInsets.displayCutout)
+    val safeTopDp = with(density) { nonImeSafeInsets.getTop(this).toDp() }
+    val safeStartDp = with(density) { nonImeSafeInsets.getLeft(this, layoutDirection).toDp() }
+    val safeEndDp = with(density) { nonImeSafeInsets.getRight(this, layoutDirection).toDp() }
+    val navBottomPx = nonImeSafeInsets.getBottom(density)
+    val liveImeBottomPx = WindowInsets.ime.getBottom(density)
+    val minRealKeyboardPx = navBottomPx + with(density) { 80.dp.roundToPx() }
+
+    val fallbackKeyboardBottomPx = remember(windowSize.height, navBottomPx, density) {
+        with(density) {
+            val estimatedBodyPx = (windowSize.height * 0.34f)
+                .roundToInt()
+                .coerceIn(260.dp.roundToPx(), 330.dp.roundToPx())
+            navBottomPx + estimatedBodyPx
+        }
+    }
+
+    var reservedImeBottomPx by remember {
+        val persisted = gestureController.getCachedKeyboardBottomPx()
+        mutableIntStateOf(if (persisted > minRealKeyboardPx) persisted else fallbackKeyboardBottomPx)
+    }
+
+    if (liveImeBottomPx > reservedImeBottomPx && liveImeBottomPx > minRealKeyboardPx) {
+        reservedImeBottomPx = liveImeBottomPx
+        gestureController.setCachedKeyboardBottomPx(liveImeBottomPx)
+    }
+
+    LaunchedEffect(liveImeBottomPx) {
+        if (liveImeBottomPx > minRealKeyboardPx) {
+            delay(180.milliseconds)
+            reservedImeBottomPx = liveImeBottomPx
+            gestureController.setCachedKeyboardBottomPx(liveImeBottomPx)
+        }
+    }
+
+    var showPhoneKeyboardAction by remember { mutableStateOf<(() -> Unit)?>(null) }
+
     Surface(
         modifier = Modifier.fillMaxSize(),
         color = Color.Black
     ) {
-        BoxWithConstraints(
-            modifier = Modifier
-                .fillMaxSize()
-                .safeDrawingPadding()
-                .padding(horizontal = 12.dp, vertical = 8.dp)
-        ) {
-            val compactKeyboardHeight = isKeyboardRelayVisible && maxHeight < 270.dp
-
-            Column(
-                modifier = Modifier.fillMaxSize(),
-                horizontalAlignment = Alignment.CenterHorizontally
+        Column(modifier = Modifier.fillMaxSize()) {
+            BoxWithConstraints(
+                modifier = Modifier
+                    .fillMaxWidth()
+                    .weight(1f)
+                    .padding(
+                        start = safeStartDp + 12.dp,
+                        top = safeTopDp + 8.dp,
+                        end = safeEndDp + 12.dp,
+                        bottom = 8.dp,
+                    )
             ) {
-                if (!compactKeyboardHeight) {
-                    StatusHeaderCard(
-                        isServiceActive = isServiceActive,
-                        externalDisplay = externalDisplay,
-                        showOptions = showOptions,
-                        touchpadLandscape = touchpadLandscape,
-                        onEnableServiceClick = { showDisclosure = true },
-                        onCenterCursor = { gestureController.onCenterCursor() },
-                        onToggleOptions = { showOptions = !showOptions },
-                        onToggleTouchpadLandscape = {
-                            val next = !touchpadLandscape
-                            touchpadLandscape = next
-                            gestureController.touchpadLandscape = next
+                val compactKeyboardHeight = isKeyboardRelayVisible && maxHeight < 270.dp
+
+                Column(
+                    modifier = Modifier.fillMaxSize(),
+                    horizontalAlignment = Alignment.CenterHorizontally
+                ) {
+                    if (!compactKeyboardHeight) {
+                        StatusHeaderCard(
+                            isServiceActive = isServiceActive,
+                            externalDisplay = externalDisplay,
+                            showOptions = showOptions,
+                            touchpadLandscape = touchpadLandscape,
+                            onEnableServiceClick = { showDisclosure = true },
+                            onCenterCursor = { gestureController.onCenterCursor() },
+                            onToggleOptions = { showOptions = !showOptions },
+                            onToggleTouchpadLandscape = {
+                                val next = !touchpadLandscape
+                                touchpadLandscape = next
+                                gestureController.touchpadLandscape = next
+                            }
+                        )
+
+                        if (showOptions && !isKeyboardRelayVisible) {
+                            Spacer(modifier = Modifier.height(8.dp))
+                            TouchpadOptionsPanel(
+                                sensitivity = sensitivity,
+                                tapHoldDelayMs = tapHoldDelayMs,
+                                naturalScrolling = naturalScrolling,
+                                threeFingerGesturesEnabled = threeFingerGesturesEnabled,
+                                onSensitivityChange = { value ->
+                                    sensitivity = value
+                                    gestureController.sensitivity = value
+                                },
+                                onTapHoldDelayChange = { valueMs ->
+                                    tapHoldDelayMs = valueMs
+                                    gestureController.tapHoldDelayMs = valueMs
+                                },
+                                onNaturalScrollingChange = { enabled ->
+                                    naturalScrolling = enabled
+                                    gestureController.naturalScrolling = enabled
+                                },
+                                onThreeFingerGesturesChange = { enabled ->
+                                    threeFingerGesturesEnabled = enabled
+                                    gestureController.threeFingerGesturesEnabled = enabled
+                                }
+                            )
                         }
+
+                        Spacer(modifier = Modifier.height(8.dp))
+                    }
+
+                    DeXTouchpadSurface(
+                        modifier = Modifier
+                            .fillMaxWidth()
+                            .weight(1f),
+                        gestureController = gestureController,
+                        isDesktopReady = isDesktopReady,
+                        isDragging = isDragging,
+                        threeFingerGesturesEnabled = threeFingerGesturesEnabled,
+                        isTouchpadLandscape = touchpadLandscape,
+                        compactHint = isKeyboardRelayVisible
                     )
 
-                    if (showOptions && !isKeyboardRelayVisible) {
+                    if (isKeyboardRelayVisible) {
                         Spacer(modifier = Modifier.height(8.dp))
-                        TouchpadOptionsPanel(
-                            sensitivity = sensitivity,
-                            tapHoldDelayMs = tapHoldDelayMs,
-                            naturalScrolling = naturalScrolling,
-                            threeFingerGesturesEnabled = threeFingerGesturesEnabled,
-                            onSensitivityChange = { value ->
-                                sensitivity = value
-                                gestureController.sensitivity = value
+                        PhoneKeyboardRelayBar(
+                            session = activeTextSession,
+                            oledSaverMode = true,
+                            onDismissKeyboard = {
+                                gestureController.onDismissKeyboard()
                             },
-                            onTapHoldDelayChange = { valueMs ->
-                                tapHoldDelayMs = valueMs
-                                gestureController.tapHoldDelayMs = valueMs
+                            onRegisterShowKeyboard = { action ->
+                                showPhoneKeyboardAction = action
                             },
-                            onNaturalScrollingChange = { enabled ->
-                                naturalScrolling = enabled
-                                gestureController.naturalScrolling = enabled
-                            },
-                            onThreeFingerGesturesChange = { enabled ->
-                                threeFingerGesturesEnabled = enabled
-                                gestureController.threeFingerGesturesEnabled = enabled
-                            }
                         )
                     }
 
-                    Spacer(modifier = Modifier.height(8.dp))
-                }
+                    if (!compactKeyboardHeight) {
+                        Spacer(modifier = Modifier.height(8.dp))
 
-                DeXTouchpadSurface(
+                        TrackpadButtonBar(
+                            enabled = isDesktopReady,
+                            isDragging = isDragging,
+                            isKeyboardOpen = isKeyboardRelayVisible,
+                            gestureController = gestureController,
+                        )
+                    }
+                }
+            }
+
+            if (isKeyboardRelayVisible) {
+                val slotHeightPx = maxOf(reservedImeBottomPx, liveImeBottomPx, navBottomPx)
+                val slotHeightDp = with(density) { slotHeightPx.toDp() }
+                val navBottomDp = with(density) { navBottomPx.toDp() }
+                val isKeyboardSlotUncovered =
+                    liveImeBottomPx <= navBottomPx + with(density) { 24.dp.roundToPx() }
+
+                Box(
                     modifier = Modifier
                         .fillMaxWidth()
-                        .weight(1f),
-                    gestureController = gestureController,
-                    isDesktopReady = isDesktopReady,
-                    isDragging = isDragging,
-                    threeFingerGesturesEnabled = threeFingerGesturesEnabled,
-                    isTouchpadLandscape = touchpadLandscape,
-                    compactHint = isKeyboardRelayVisible
-                )
-
-                if (isKeyboardRelayVisible) {
-                    Spacer(modifier = Modifier.height(8.dp))
-                    PhoneKeyboardRelayBar(
-                        session = activeTextSession,
-                        oledSaverMode = true,
-                        onDismissKeyboard = {
-                            gestureController.onDismissKeyboard()
+                        .height(slotHeightDp)
+                        .padding(
+                            start = safeStartDp + 12.dp,
+                            end = safeEndDp + 12.dp,
+                            bottom = navBottomDp + 8.dp,
+                        ),
+                    contentAlignment = Alignment.Center,
+                ) {
+                    if (isKeyboardSlotUncovered) {
+                        Box(
+                            modifier = Modifier
+                                .fillMaxSize()
+                                .clip(RoundedCornerShape(16.dp))
+                                .background(Color(0xFF050508))
+                                .border(1.dp, Color(0xFF1E1E2E), RoundedCornerShape(16.dp))
+                                .clickable {
+                                    rootView.performHapticFeedback(
+                                        android.view.HapticFeedbackConstants.CLOCK_TICK
+                                    )
+                                    showPhoneKeyboardAction?.invoke()
+                                },
+                            contentAlignment = Alignment.Center,
+                        ) {
+                            Text(
+                                text = stringResource(R.string.keyboard_slot_tap_hint),
+                                color = Color(0xFF6C7086),
+                                fontSize = 13.sp,
+                                fontWeight = FontWeight.Medium,
+                                textAlign = TextAlign.Center,
+                            )
                         }
-                    )
+                    }
                 }
-
-                if (!compactKeyboardHeight) {
-                    Spacer(modifier = Modifier.height(8.dp))
-
-                    TrackpadButtonBar(
-                        enabled = isDesktopReady,
-                        isDragging = isDragging,
-                        isKeyboardOpen = isKeyboardRelayVisible,
-                        gestureController = gestureController,
-                    )
-                }
+            } else {
+                val closedBottomDp = with(density) { maxOf(navBottomPx, liveImeBottomPx).toDp() }
+                Spacer(modifier = Modifier.height(closedBottomDp))
             }
         }
     }

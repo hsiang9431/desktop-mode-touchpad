@@ -297,6 +297,7 @@ fun PhoneKeyboardRelayBar(
     session: ExternalTextSession,
     oledSaverMode: Boolean,
     onDismissKeyboard: () -> Unit,
+    onRegisterShowKeyboard: ((() -> Unit)?) -> Unit = {},
 ) {
     val context = LocalContext.current
     val activity = remember(context) { context.findActivity() }
@@ -356,6 +357,25 @@ fun PhoneKeyboardRelayBar(
                 hidePhoneSoftKeyboard(activity, view)
                 latestOnDismiss()
             }
+        }
+    }
+
+    DisposableEffect(editTextRef, activity) {
+        val view = editTextRef
+        if (view != null) {
+            onRegisterShowKeyboard {
+                if (view.isAttachedToWindow) {
+                    view.isClosingKeyboard = false
+                    TouchpadAccessibilityService.instance?.onPhoneDisplayTouchedByUser()
+                    TouchpadAccessibilityService.instance?.onPhoneActivityRefocused()
+                    showImeOnFocusedEditText(activity, view, forceRestartInput = true)
+                }
+            }
+        } else {
+            onRegisterShowKeyboard(null)
+        }
+        onDispose {
+            onRegisterShowKeyboard(null)
         }
     }
 

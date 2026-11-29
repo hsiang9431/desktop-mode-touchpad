@@ -2290,10 +2290,6 @@ class TouchpadAccessibilityService : AccessibilityService() {
             instance?.syncServiceSessionState()
         }
 
-        fun notifyExternalDisplayUnplugged() {
-            instance?.handleExternalDisplayDisconnected(notifyActivityListener = false)
-        }
-
         private val _isConnected = MutableStateFlow(false)
         val isConnected: StateFlow<Boolean> = _isConnected.asStateFlow()
 
