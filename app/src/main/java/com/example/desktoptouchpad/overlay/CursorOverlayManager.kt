@@ -110,6 +110,7 @@ enum class CursorStyle(
 
 class CursorOverlayManager(
     private val service: AccessibilityService,
+    private val onExternalDisplayAvailable: (() -> Unit)? = null,
     private val onAllExternalDisplaysLost: (() -> Unit)? = null,
 ) {
 
@@ -144,6 +145,8 @@ class CursorOverlayManager(
         refreshEffectiveCursorStyle()
     }
 
+    private var isSessionAllowed = false
+
     var activeDisplayId: Int = Display.INVALID_DISPLAY
         private set
 
@@ -152,16 +155,20 @@ class CursorOverlayManager(
 
     private val displayListener = object : DisplayManager.DisplayListener {
         override fun onDisplayAdded(displayId: Int) {
+            if (displayId != Display.DEFAULT_DISPLAY &&
+                hasConnectedExternalDisplay(displayManager)
+            ) {
+                onExternalDisplayAvailable?.invoke()
+            }
             syncTargetDisplay()
         }
 
         override fun onDisplayRemoved(displayId: Int) {
-            val wasActive = (displayId == activeDisplayId)
-            if (wasActive) {
+            if (displayId == activeDisplayId) {
                 detachOverlay()
             }
             syncTargetDisplay()
-            if (wasActive &&
+            if (displayId != Display.DEFAULT_DISPLAY &&
                 activeDisplayId == Display.INVALID_DISPLAY &&
                 !hasConnectedExternalDisplay(displayManager)
             ) {
@@ -173,6 +180,11 @@ class CursorOverlayManager(
             if (displayId == activeDisplayId) {
                 refreshActiveDisplayBounds()
             } else {
+                if (displayId != Display.DEFAULT_DISPLAY &&
+                    findExternalDisplay() != null
+                ) {
+                    onExternalDisplayAvailable?.invoke()
+                }
                 syncTargetDisplay()
             }
         }
@@ -184,6 +196,7 @@ class CursorOverlayManager(
     }
 
     fun stop() {
+        isSessionAllowed = false
         try {
             displayManager.unregisterDisplayListener(displayListener)
         } catch (_: IllegalArgumentException) {
@@ -192,7 +205,29 @@ class CursorOverlayManager(
         detachOverlay()
     }
 
+    fun setSessionAllowed(allowed: Boolean) {
+        if (isSessionAllowed == allowed) {
+            if (allowed) {
+                syncTargetDisplay()
+            }
+            return
+        }
+        isSessionAllowed = allowed
+        if (allowed) {
+            syncTargetDisplay()
+        } else {
+            detachOverlay()
+        }
+    }
+
     fun syncTargetDisplay() {
+        if (!isSessionAllowed) {
+            if (activeDisplayId != Display.INVALID_DISPLAY || cursorView != null) {
+                detachOverlay()
+            }
+            return
+        }
+
         val targetDisplay = findExternalDisplay()
         if (targetDisplay == null) {
             if (activeDisplayId != Display.INVALID_DISPLAY) {
@@ -213,6 +248,12 @@ class CursorOverlayManager(
     private fun findExternalDisplay(): Display? = findExternalDisplay(displayManager)
 
     private fun attachToDisplay(display: Display) {
+        if (!isSessionAllowed ||
+            display.displayId == Display.DEFAULT_DISPLAY ||
+            display.displayId == Display.INVALID_DISPLAY
+        ) {
+            return
+        }
         val overlayContext = createOverlayContext(display)
         val wm = overlayContext.getSystemService(Context.WINDOW_SERVICE) as WindowManager
         val (width, height) = readDisplayBounds(wm, display)
@@ -247,7 +288,7 @@ class CursorOverlayManager(
 
         val layoutParams = createOverlayLayoutParams(cursorSizePx)
 
-        val added = tryAddOverlayView(wm, imageView, layoutParams) ||
+        val added = tryAddOverlayView(wm, imageView, layoutParams, display.displayId) ||
             tryFallbackDisplayContext(display, cursorSizePx)
 
         if (added) {
@@ -298,8 +339,20 @@ class CursorOverlayManager(
     private fun tryAddOverlayView(
         wm: WindowManager,
         view: ImageView,
-        layoutParams: WindowManager.LayoutParams
+        layoutParams: WindowManager.LayoutParams,
+        expectedDisplayId: Int,
     ): Boolean {
+        if (expectedDisplayId == Display.DEFAULT_DISPLAY ||
+            expectedDisplayId == Display.INVALID_DISPLAY
+        ) {
+            return false
+        }
+        if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.R) {
+            val resolvedDisplayId = runCatching { view.context.display.displayId }.getOrNull()
+            if (resolvedDisplayId != null && resolvedDisplayId != expectedDisplayId) {
+                return false
+            }
+        }
         return try {
             wm.addView(view, layoutParams)
             windowManager = wm
@@ -313,8 +366,17 @@ class CursorOverlayManager(
 
     private fun tryFallbackDisplayContext(display: Display, sizePx: Int): Boolean {
         if (Build.VERSION.SDK_INT < Build.VERSION_CODES.S) return false
+        if (display.displayId == Display.DEFAULT_DISPLAY ||
+            display.displayId == Display.INVALID_DISPLAY
+        ) {
+            return false
+        }
         return try {
             val fallbackContext = service.createDisplayContext(display)
+            val resolvedDisplayId = runCatching { fallbackContext.display.displayId }.getOrNull()
+            if (resolvedDisplayId != null && resolvedDisplayId != display.displayId) {
+                return false
+            }
             val fallbackWm =
                 fallbackContext.getSystemService(Context.WINDOW_SERVICE) as WindowManager
             val fallbackView = ImageView(fallbackContext).apply {
@@ -480,10 +542,17 @@ class CursorOverlayManager(
         mainHandler.removeCallbacks(clearContextVisualRunnable)
         cursorView?.let { view ->
             (view.drawable as? Animatable)?.stop()
-            try {
-                windowManager?.removeView(view)
-            } catch (_: Exception) {
-                // View was already detached
+            val wm = windowManager
+            if (wm != null) {
+                try {
+                    wm.removeViewImmediate(view)
+                } catch (_: Exception) {
+                    try {
+                        wm.removeView(view)
+                    } catch (_: Exception) {
+                        // View was already detached
+                    }
+                }
             }
         }
         cursorView = null

@@ -40,7 +40,13 @@ class ExternalTextBridge(
     private val service: AccessibilityService,
     private val dispatchInternalTap: (displayId: Int, x: Float, y: Float) -> Boolean,
     private val onSuppressExternalSoftKeyboard: () -> Unit,
-    private val onAllowPhoneSoftKeyboard: () -> Unit,
+    private val onExternalEditorInputStarted: (
+        packageName: String,
+        restarting: Boolean,
+        duringDirectAction: Boolean,
+    ) -> Unit,
+    private val onPhoneAppInputStarted: () -> Unit,
+    private val isPhoneRelayWindowFocused: () -> Boolean = { true },
 ) {
     private val mainHandler = Handler(Looper.getMainLooper())
     private val sessionIdCounter = AtomicLong(1L)
@@ -69,6 +75,8 @@ class ExternalTextBridge(
 
     private var pendingAction: PendingForceInputAction? = null
     private var externalTapTransitionUntilUptimeMs: Long = 0L
+    private var internalExternalTapUntilUptimeMs: Long = 0L
+    private var directNodeActionUntilUptimeMs: Long = 0L
     private var api33Helper: Any? = null
 
     fun isExternalFocusTransitionActive(): Boolean {
@@ -76,10 +84,18 @@ class ExternalTextBridge(
             (SystemClock.uptimeMillis() < externalTapTransitionUntilUptimeMs)
     }
 
+    fun isInternalExternalTapInFlight(): Boolean {
+        return (pendingAction != null) ||
+            (SystemClock.uptimeMillis() < internalExternalTapUntilUptimeMs)
+    }
+
+    private fun isDirectNodeActionActive(): Boolean {
+        return SystemClock.uptimeMillis() < directNodeActionUntilUptimeMs
+    }
+
     private val restorePhoneKeyboardRunnable: Runnable = Runnable {
         val current = _session.value
         if (current != null) {
-            onAllowPhoneSoftKeyboard()
             _session.value = current.copy(
                 refocusTrigger = refocusCounter.incrementAndGet()
             )
@@ -106,7 +122,6 @@ class ExternalTextBridge(
             windowTitle = hitWin?.title?.toString()
         )
 
-        onAllowPhoneSoftKeyboard()
         _session.value = current.copy(
             displayId = lastTapDisplayId,
             targetLabel = updatedLabel,
@@ -161,6 +176,33 @@ class ExternalTextBridge(
         return helper.inputMethod
     }
 
+    private val deferredTargetCaptureRunnable: Runnable = Runnable {
+        val current = _session.value ?: return@Runnable
+        if (targetDisplayId == Display.INVALID_DISPLAY) return@Runnable
+        val existing = targetNode
+        if (existing != null && existing.refresh() && isEditableNode(existing)) {
+            return@Runnable
+        }
+        val resolvedWin = captureTargetAt(
+            activeExternalDisplayId = targetDisplayId,
+            fallbackX = targetAnchorX,
+            fallbackY = targetAnchorY,
+        )
+        if (targetNode != null) {
+            val updatedHint = extractHint(targetNode)
+            val updatedLabel = resolveTargetLabel(
+                packageName = targetPackage.orEmpty(),
+                windowTitle = resolvedWin?.title?.toString(),
+            )
+            if (updatedHint != current.hintText || updatedLabel != current.targetLabel) {
+                _session.value = current.copy(
+                    targetLabel = updatedLabel,
+                    hintText = updatedHint,
+                )
+            }
+        }
+    }
+
     fun clearAll() {
         cancelPendingCallbacks()
         pendingAction = null
@@ -171,6 +213,8 @@ class ExternalTextBridge(
         lastExternalEditorPackage = null
         lastExternalEditorAction = EditorInfo.IME_ACTION_UNSPECIFIED
         externalTapTransitionUntilUptimeMs = 0L
+        internalExternalTapUntilUptimeMs = 0L
+        directNodeActionUntilUptimeMs = 0L
         lastTapDisplayId = Display.INVALID_DISPLAY
         lastTapPoint = null
         if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.TIRAMISU) {
@@ -215,24 +259,25 @@ class ExternalTextBridge(
         mainHandler.removeCallbacks(fallbackSetTextRunnable)
         mainHandler.removeCallbacks(restorePhoneKeyboardRunnable)
         mainHandler.removeCallbacks(postTapRefreshRunnable)
+        mainHandler.removeCallbacks(deferredTargetCaptureRunnable)
     }
 
     /**
      * Called right BEFORE dispatching a user tap on the external display.
-     * When the phone keyboard session is closed, keeps external onscreen keyboard suppressed.
-     * When the phone keyboard session is open, updates the selected target box and keeps the
-     * phone keyboard focused without toggling SHOW_MODE_HIDDEN (avoiding any Gboard flicker).
+     * Always suppresses the soft keyboard before external focus lands so the external display
+     * never shows an onscreen keyboard; if a phone keyboard session is open, refreshes the
+     * selected target box and triggers phone refocus after the tap completes.
      */
     fun onBeforeExternalTap(displayId: Int, x: Float, y: Float) {
         if (displayId == Display.INVALID_DISPLAY) return
         cancelPendingAutoOpen()
+        directNodeActionUntilUptimeMs = 0L
         lastTapDisplayId = displayId
         lastTapPoint = PointF(x, y)
+        onSuppressExternalSoftKeyboard()
 
-        if (_session.value == null) {
-            onSuppressExternalSoftKeyboard()
-        } else {
-            externalTapTransitionUntilUptimeMs = SystemClock.uptimeMillis() + 350L
+        if (_session.value != null) {
+            externalTapTransitionUntilUptimeMs = SystemClock.uptimeMillis() + 900L
             mainHandler.removeCallbacks(postTapRefreshRunnable)
             mainHandler.postDelayed(postTapRefreshRunnable, 115L)
         }
@@ -241,6 +286,7 @@ class ExternalTextBridge(
     /**
      * Called when opening the phone keyboard (either manually via the Keyboard button or
      * automatically after clicking with a text-editing cursor).
+     * Keeps SHOW_MODE_HIDDEN active until PhoneKeyboardRelayBar claims top display focus on the phone.
      */
     fun openManualKeyboard(
         activeExternalDisplayId: Int,
@@ -249,6 +295,7 @@ class ExternalTextBridge(
     ): Boolean {
         if (activeExternalDisplayId == Display.INVALID_DISPLAY) return false
         cancelPendingAutoOpen()
+        mainHandler.removeCallbacks(deferredTargetCaptureRunnable)
 
         val tapPt = lastTapPoint
         val fallbackX = if (lastTapDisplayId == activeExternalDisplayId && tapPt != null) {
@@ -269,8 +316,6 @@ class ExternalTextBridge(
             windowTitle = resolvedWin?.title?.toString()
         )
 
-        onAllowPhoneSoftKeyboard()
-
         _session.value = ExternalTextSession(
             sessionId = sessionIdCounter.getAndIncrement(),
             displayId = activeExternalDisplayId,
@@ -278,6 +323,13 @@ class ExternalTextBridge(
             hintText = hint,
             refocusTrigger = refocusCounter.incrementAndGet(),
         )
+
+        if (targetNode == null) {
+            // Some external apps (e.g. Chrome NTP search -> top UrlBar) mount the real EditText
+            // ~120-200ms after the tap; capture it silently once mounted so Insert/Clear/Backspace
+            // stay on the zero-flicker direct AccessibilityNodeInfo path.
+            mainHandler.postDelayed(deferredTargetCaptureRunnable, 180L)
+        }
         return true
     }
 
@@ -441,9 +493,14 @@ class ExternalTextBridge(
      * Fallback path: only used for non-accessibility surfaces (e.g. raw canvas/terminal).
      */
     private fun executeFlickerFreeOrFallback(action: PendingForceInputAction) {
+        directNodeActionUntilUptimeMs = SystemClock.uptimeMillis() + 500L
+
         // 1. If API 33+ InputMethod somehow already has an active external connection (e.g. per-display focus), use it directly.
         if (executeDirectImeCommitIfConnected(action)) {
             markTargetModifiedAfterAction(action)
+            if (_session.value != null) {
+                scheduleRestorePhoneKeyboard()
+            }
             return
         }
 
@@ -451,8 +508,13 @@ class ExternalTextBridge(
         // without changing SoftKeyboardController mode and without tapping away phone window focus!
         val directResult = tryDirectAccessibilityNodeAction(action)
         if (directResult == DirectNodeResult.COMPLETE) {
+            if (_session.value != null && !isPhoneRelayWindowFocused()) {
+                scheduleRestorePhoneKeyboard()
+            }
             return
         }
+
+        directNodeActionUntilUptimeMs = 0L
 
         // If text was already inserted via ACTION_SET_TEXT and only single-line Enter remained unhandled:
         val remainingAction = if (directResult == DirectNodeResult.TEXT_DONE_NEEDS_ENTER) {
@@ -473,6 +535,11 @@ class ExternalTextBridge(
         mainHandler.removeCallbacks(typeNullGraceRunnable)
         mainHandler.removeCallbacks(fallbackSetTextRunnable)
         mainHandler.removeCallbacks(restorePhoneKeyboardRunnable)
+        directNodeActionUntilUptimeMs = 0L
+        val now = SystemClock.uptimeMillis()
+        externalTapTransitionUntilUptimeMs = now + 1100L
+        internalExternalTapUntilUptimeMs = now + 70L
+        onSuppressExternalSoftKeyboard()
 
         if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.TIRAMISU) {
             pendingAction = action
@@ -501,15 +568,26 @@ class ExternalTextBridge(
     }
 
     private fun scheduleRestorePhoneKeyboard() {
+        val now = SystemClock.uptimeMillis()
+        externalTapTransitionUntilUptimeMs = now + 1100L
+        val waitForExternalTapUpMs = (internalExternalTapUntilUptimeMs - now).coerceAtLeast(0L)
+        val delayMs = (waitForExternalTapUpMs + 35L).coerceAtLeast(45L)
         mainHandler.removeCallbacks(restorePhoneKeyboardRunnable)
-        mainHandler.postDelayed(restorePhoneKeyboardRunnable, 35L)
+        mainHandler.postDelayed(restorePhoneKeyboardRunnable, delayMs)
+    }
+
+    internal fun onPhoneAppInputStartedFromIme() {
+        onPhoneAppInputStarted()
     }
 
     internal fun onExternalInputStartedFromIme(
         packageName: String,
         inputType: Int,
         imeOptions: Int,
+        restarting: Boolean,
     ) {
+        val duringDirectAction = isDirectNodeActionActive() && (pendingAction == null)
+        onExternalEditorInputStarted(packageName, restarting, duringDirectAction)
         val hasEditorClass = (inputType and InputType.TYPE_MASK_CLASS) != InputType.TYPE_NULL
         if (hasEditorClass) {
             lastExternalEditorPackage = packageName
@@ -720,20 +798,36 @@ class ExternalTextBridge(
 
         val win = findTopWindowAtPoint(displayId, anchorX.toInt(), anchorY.toInt())
         val hit = win?.root?.let {
-            hitTestEditableNode(it, anchorX.toInt(), anchorY.toInt(), slopPx = 12, depth = 0)
+            hitTestEditableNode(it, anchorX.toInt(), anchorY.toInt(), slopPx = 16, depth = 0)
         }
         if (hit != null) {
-            targetNode = hit
+            updateTargetMetadataFromNode(hit)
             return hit
         }
 
         val focused = findFocusedEditableOnDisplay(displayId)?.first
         if (focused != null) {
-            targetNode = focused
+            updateTargetMetadataFromNode(focused)
             return focused
         }
 
         return null
+    }
+
+    private fun updateTargetMetadataFromNode(node: AccessibilityNodeInfo) {
+        targetNode = node
+        val pkg = node.packageName?.toString()
+        if (!pkg.isNullOrBlank()) {
+            targetPackage = pkg
+        }
+        val bounds = Rect()
+        node.getBoundsInScreen(bounds)
+        if (!bounds.isEmpty &&
+            !bounds.contains(targetAnchorX.toInt(), targetAnchorY.toInt())
+        ) {
+            targetAnchorX = bounds.exactCenterX()
+            targetAnchorY = bounds.exactCenterY()
+        }
     }
 
     private fun findFocusedEditableOnDisplay(
@@ -747,13 +841,19 @@ class ExternalTextBridge(
         )
         for (win in orderedForFocus) {
             val root = win.root ?: continue
-            val inputFocused = root.findFocus(AccessibilityNodeInfo.FOCUS_INPUT) ?: continue
-            if (isEditableNode(inputFocused)) {
-                return Pair(inputFocused, win)
+            val inputFocused = root.findFocus(AccessibilityNodeInfo.FOCUS_INPUT)
+            if (inputFocused != null) {
+                if (isEditableNode(inputFocused)) {
+                    return Pair(inputFocused, win)
+                }
+                val inner = findFocusedEditableDescendant(inputFocused, depth = 0)
+                if (inner != null) {
+                    return Pair(inner, win)
+                }
             }
-            val inner = findFocusedEditableDescendant(inputFocused, depth = 0)
-            if (inner != null) {
-                return Pair(inner, win)
+            val fallbackInner = findFocusedEditableDescendant(root, depth = 0)
+            if (fallbackInner != null) {
+                return Pair(fallbackInner, win)
             }
         }
         return null
@@ -763,7 +863,7 @@ class ExternalTextBridge(
         node: AccessibilityNodeInfo,
         depth: Int,
     ): AccessibilityNodeInfo? {
-        if (depth > 24) return null
+        if (depth > 64) return null
         for (i in node.childCount - 1 downTo 0) {
             val child = node.getChild(i) ?: continue
             if (isEditableNode(child) && child.isFocused) {
@@ -794,7 +894,7 @@ class ExternalTextBridge(
         slopPx: Int,
         depth: Int,
     ): AccessibilityNodeInfo? {
-        if (depth > 30 || !node.isVisibleToUser) return null
+        if (depth > 64 || !node.isVisibleToUser) return null
         val bounds = Rect()
         node.getBoundsInScreen(bounds)
         if (bounds.isEmpty) return null
@@ -871,6 +971,7 @@ private class Api33InputMethodBridge(
             if (pkg == service.packageName) {
                 activeExternalPackage = null
                 activeExternalInputType = InputType.TYPE_NULL
+                bridge.onPhoneAppInputStartedFromIme()
                 return
             }
             activeExternalPackage = pkg
@@ -879,6 +980,7 @@ private class Api33InputMethodBridge(
                 packageName = pkg,
                 inputType = attribute.inputType,
                 imeOptions = attribute.imeOptions,
+                restarting = restarting,
             )
         }
 

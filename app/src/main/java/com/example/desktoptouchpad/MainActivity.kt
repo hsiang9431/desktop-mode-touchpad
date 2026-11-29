@@ -1,6 +1,5 @@
 package com.example.desktoptouchpad
 
-import android.app.ActivityOptions
 import android.app.KeyguardManager
 import android.content.BroadcastReceiver
 import android.content.Context
@@ -22,6 +21,7 @@ import androidx.activity.ComponentActivity
 import androidx.activity.SystemBarStyle
 import androidx.activity.compose.setContent
 import androidx.activity.enableEdgeToEdge
+import androidx.lifecycle.Lifecycle
 import androidx.compose.foundation.BorderStroke
 import androidx.compose.foundation.background
 import androidx.compose.foundation.border
@@ -57,7 +57,6 @@ import androidx.compose.material3.rememberSliderState
 import androidx.compose.runtime.Composable
 import androidx.compose.runtime.DisposableEffect
 import androidx.compose.runtime.LaunchedEffect
-import androidx.compose.runtime.SideEffect
 import androidx.compose.runtime.collectAsState
 import androidx.compose.runtime.getValue
 import androidx.compose.runtime.mutableFloatStateOf
@@ -112,29 +111,13 @@ class MainActivity : ComponentActivity() {
     private val mainHandler = Handler(Looper.getMainLooper())
     private lateinit var displayManager: DisplayManager
 
-    private var canSuppressFocusOnInput: Boolean = false
-    private var isTouchDown: Boolean = false
-    private var isInputActivityActive: Boolean = false
-    private var appliedWindowFocusable: Boolean = true
     private var desiredKeepScreenOn: Boolean = false
     private var isActivityStarted: Boolean = false
     private var isUnplugExitArmed: Boolean = false
     private var isUnplugConfirmationPending: Boolean = false
+    private var pendingExitAfterUnlock: Boolean = false
     private var isExitingFromUnplug: Boolean = false
-    private var isScreenOffReceiverRegistered: Boolean = false
-
-    private val clearInputActivityRunnable: Runnable = Runnable {
-        if (isDestroyed || isFinishing) return@Runnable
-        if (isTouchDown ||
-            TouchpadAccessibilityService.isDragging.value ||
-            TouchpadAccessibilityService.instance?.hasActiveContinuousGesture() == true
-        ) {
-            mainHandler.postDelayed(clearInputActivityRunnable, INPUT_IDLE_CLEAR_DELAY_MS)
-            return@Runnable
-        }
-        isInputActivityActive = false
-        syncWindowFlagsIfInteractive()
-    }
+    private var isScreenReceiverRegistered: Boolean = false
 
     private val armUnplugExitRunnable = Runnable {
         if (!isDestroyed && !isFinishing &&
@@ -148,10 +131,40 @@ class MainActivity : ComponentActivity() {
         isUnplugConfirmationPending = false
         if (isDestroyed || isFinishing) return@Runnable
         if (CursorOverlayManager.hasConnectedExternalDisplay(displayManager)) {
-            syncWindowFlagsIfInteractive()
+            pendingExitAfterUnlock = false
+            syncKeepScreenOnFlag()
             scheduleArmUnplugExitIfNeeded()
         } else if (isUnplugExitArmed) {
             exitAppOnDisplayUnplugged()
+        }
+    }
+
+    private val deferredPostUnlockExitRunnable = Runnable {
+        if (isDestroyed || isFinishing || !pendingExitAfterUnlock) return@Runnable
+        if (CursorOverlayManager.hasConnectedExternalDisplay(displayManager)) {
+            pendingExitAfterUnlock = false
+            if (isActivityStarted && isPhoneInteractiveAndUnlocked()) {
+                TouchpadAccessibilityService.setMainActivityStarted(true)
+                syncKeepScreenOnFlag()
+            }
+            return@Runnable
+        }
+        if (isPhoneInteractiveAndUnlocked()) {
+            pendingExitAfterUnlock = false
+            exitAppOnDisplayUnplugged()
+        }
+    }
+
+    private val deferredPostUnlockResumeRunnable = Runnable {
+        if (isDestroyed || isFinishing || isExitingFromUnplug || pendingExitAfterUnlock) {
+            return@Runnable
+        }
+        if (isActivityStarted &&
+            lifecycle.currentState.isAtLeast(Lifecycle.State.RESUMED) &&
+            isPhoneInteractiveAndUnlocked()
+        ) {
+            TouchpadAccessibilityService.setMainActivityStarted(true)
+            syncKeepScreenOnFlag()
         }
     }
 
@@ -181,51 +194,129 @@ class MainActivity : ComponentActivity() {
         }
     }
 
-    private val screenOffReceiver = object : BroadcastReceiver() {
+    private val screenStateReceiver = object : BroadcastReceiver() {
         override fun onReceive(context: Context?, intent: Intent?) {
-            if (intent?.action == Intent.ACTION_SCREEN_OFF) {
-                // Guarantee phone window focusability and soft keyboard showMode are restored
-                // immediately as the screen turns off so Keyguard/lockscreen is never blocked.
-                restoreNormalPhoneWindowFlags()
-                TouchpadAccessibilityService.setMainActivityStarted(false)
+            when (intent?.action) {
+                Intent.ACTION_SCREEN_OFF -> {
+                    suspendForLockOrSleep()
+                }
+                Intent.ACTION_USER_PRESENT -> {
+                    if (pendingExitAfterUnlock) {
+                        mainHandler.removeCallbacks(deferredPostUnlockExitRunnable)
+                        mainHandler.postDelayed(
+                            deferredPostUnlockExitRunnable,
+                            POST_UNLOCK_EXIT_DELAY_MS,
+                        )
+                    } else if (isActivityStarted) {
+                        mainHandler.removeCallbacks(deferredPostUnlockResumeRunnable)
+                        mainHandler.postDelayed(
+                            deferredPostUnlockResumeRunnable,
+                            POST_UNLOCK_RESUME_SETTLE_MS,
+                        )
+                    }
+                }
             }
         }
     }
 
+    private fun isPhoneInteractiveAndUnlocked(): Boolean {
+        val powerManager = getSystemService(PowerManager::class.java)
+        if (powerManager?.isInteractive == false) return false
+        val keyguardManager = getSystemService(KeyguardManager::class.java)
+        return keyguardManager?.isKeyguardLocked != true &&
+            keyguardManager?.isDeviceLocked != true
+    }
+
+    private fun hidePhoneSoftInput() {
+        runCatching {
+            val imm = getSystemService(InputMethodManager::class.java)
+            imm?.hideSoftInputFromWindow(window.decorView.windowToken, 0)
+        }
+    }
+
+    private fun suspendForLockOrSleep() {
+        mainHandler.removeCallbacks(deferredPostUnlockResumeRunnable)
+        mainHandler.removeCallbacks(deferredPostUnlockExitRunnable)
+        if (isUnplugConfirmationPending) {
+            isUnplugConfirmationPending = false
+            mainHandler.removeCallbacks(confirmUnplugExitRunnable)
+            if (isUnplugExitArmed &&
+                !CursorOverlayManager.hasConnectedExternalDisplay(displayManager)
+            ) {
+                pendingExitAfterUnlock = true
+            }
+        }
+        restoreNormalPhoneWindowFlags()
+        hidePhoneSoftInput()
+        TouchpadAccessibilityService.instance?.dismissKeyboardSession()
+        TouchpadAccessibilityService.setMainActivityStarted(false)
+    }
+
     override fun onStart() {
         super.onStart()
+        isActivityStarted = true
+
         if (CursorOverlayManager.hasConnectedExternalDisplay(displayManager)) {
             onExternalDisplayDetected()
         } else if (isUnplugExitArmed) {
-            onPotentialExternalDisplayUnplugged()
+            if (isPhoneInteractiveAndUnlocked()) {
+                onPotentialExternalDisplayUnplugged()
+            } else {
+                pendingExitAfterUnlock = true
+            }
         }
 
-        isActivityStarted = true
-        TouchpadAccessibilityService.setMainActivityStarted(true)
-        syncWindowFlagsIfInteractive()
+        if (isPhoneInteractiveAndUnlocked() && !pendingExitAfterUnlock && !isExitingFromUnplug) {
+            TouchpadAccessibilityService.setMainActivityStarted(true)
+            syncKeepScreenOnFlag()
+        } else {
+            restoreNormalPhoneWindowFlags()
+            TouchpadAccessibilityService.setMainActivityStarted(false)
+        }
     }
 
     override fun onResume() {
         super.onResume()
-        if (!isExitingFromUnplug) {
-            syncWindowFlagsIfInteractive()
+        if (isExitingFromUnplug) return
+
+        if (pendingExitAfterUnlock) {
+            if (CursorOverlayManager.hasConnectedExternalDisplay(displayManager)) {
+                pendingExitAfterUnlock = false
+            } else if (isPhoneInteractiveAndUnlocked()) {
+                mainHandler.removeCallbacks(deferredPostUnlockExitRunnable)
+                mainHandler.postDelayed(
+                    deferredPostUnlockExitRunnable,
+                    POST_UNLOCK_EXIT_DELAY_MS,
+                )
+                return
+            } else {
+                return
+            }
+        }
+
+        if (isPhoneInteractiveAndUnlocked()) {
+            TouchpadAccessibilityService.setMainActivityStarted(true)
+            syncKeepScreenOnFlag()
+        } else {
+            restoreNormalPhoneWindowFlags()
+            TouchpadAccessibilityService.setMainActivityStarted(false)
         }
     }
 
     override fun onPause() {
-        val powerManager = getSystemService(PowerManager::class.java)
-        val keyguardManager = getSystemService(KeyguardManager::class.java)
-        if (powerManager?.isInteractive == false || keyguardManager?.isKeyguardLocked == true) {
-            restoreNormalPhoneWindowFlags()
-            TouchpadAccessibilityService.setMainActivityStarted(false)
+        if (!isPhoneInteractiveAndUnlocked()) {
+            suspendForLockOrSleep()
         }
         super.onPause()
     }
 
     override fun onStop() {
         isActivityStarted = false
+        mainHandler.removeCallbacks(deferredPostUnlockResumeRunnable)
         restoreNormalPhoneWindowFlags()
         if (!isChangingConfigurations) {
+            hidePhoneSoftInput()
+            TouchpadAccessibilityService.instance?.dismissKeyboardSession()
             TouchpadAccessibilityService.setMainActivityStarted(false)
         }
         super.onStop()
@@ -234,13 +325,14 @@ class MainActivity : ComponentActivity() {
     override fun onDestroy() {
         mainHandler.removeCallbacks(armUnplugExitRunnable)
         mainHandler.removeCallbacks(confirmUnplugExitRunnable)
-        mainHandler.removeCallbacks(clearInputActivityRunnable)
+        mainHandler.removeCallbacks(deferredPostUnlockExitRunnable)
+        mainHandler.removeCallbacks(deferredPostUnlockResumeRunnable)
         if (::displayManager.isInitialized) {
             runCatching { displayManager.unregisterDisplayListener(displayListener) }
         }
-        if (isScreenOffReceiverRegistered) {
-            isScreenOffReceiverRegistered = false
-            runCatching { unregisterReceiver(screenOffReceiver) }
+        if (isScreenReceiverRegistered) {
+            isScreenReceiverRegistered = false
+            runCatching { unregisterReceiver(screenStateReceiver) }
         }
         if (TouchpadAccessibilityService.onExternalDisplayUnpluggedListener === serviceUnplugCallback) {
             TouchpadAccessibilityService.onExternalDisplayUnpluggedListener = null
@@ -249,39 +341,18 @@ class MainActivity : ComponentActivity() {
         super.onDestroy()
     }
 
-    override fun dispatchTouchEvent(ev: MotionEvent?): Boolean {
-        when (ev?.actionMasked) {
-            MotionEvent.ACTION_DOWN,
-            MotionEvent.ACTION_POINTER_DOWN,
-            MotionEvent.ACTION_MOVE,
-            -> {
-                isTouchDown = true
-                onActiveInputDetected()
-            }
-            MotionEvent.ACTION_UP,
-            MotionEvent.ACTION_CANCEL,
-            -> {
-                isTouchDown = false
-                scheduleClearInputActivityIfNeeded()
-            }
+    override fun onNewIntent(intent: Intent) {
+        super.onNewIntent(intent)
+        if (isPhoneInteractiveAndUnlocked()) {
+            TouchpadAccessibilityService.instance?.onPhoneActivityRefocused()
         }
-        return super.dispatchTouchEvent(ev)
     }
 
-    override fun dispatchGenericMotionEvent(ev: MotionEvent?): Boolean {
-        when (ev?.actionMasked) {
-            MotionEvent.ACTION_SCROLL,
-            MotionEvent.ACTION_BUTTON_PRESS,
-            MotionEvent.ACTION_BUTTON_RELEASE,
-            MotionEvent.ACTION_HOVER_MOVE,
-            -> {
-                onActiveInputDetected()
-                if (!isTouchDown) {
-                    scheduleClearInputActivityIfNeeded()
-                }
-            }
+    override fun dispatchTouchEvent(ev: MotionEvent?): Boolean {
+        if (ev?.actionMasked == MotionEvent.ACTION_DOWN) {
+            TouchpadAccessibilityService.instance?.onPhoneDisplayTouchedByUser()
         }
-        return super.dispatchGenericMotionEvent(ev)
+        return super.dispatchTouchEvent(ev)
     }
 
     override fun onCreate(savedInstanceState: Bundle?) {
@@ -303,8 +374,12 @@ class MainActivity : ComponentActivity() {
         displayManager.registerDisplayListener(displayListener, mainHandler)
         TouchpadAccessibilityService.onExternalDisplayUnpluggedListener = serviceUnplugCallback
 
-        registerReceiver(screenOffReceiver, IntentFilter(Intent.ACTION_SCREEN_OFF))
-        isScreenOffReceiverRegistered = true
+        val screenFilter = IntentFilter().apply {
+            addAction(Intent.ACTION_SCREEN_OFF)
+            addAction(Intent.ACTION_USER_PRESENT)
+        }
+        registerReceiver(screenStateReceiver, screenFilter)
+        isScreenReceiverRegistered = true
 
         setContent {
             MaterialTheme(colorScheme = OledDimColorScheme) {
@@ -315,19 +390,7 @@ class MainActivity : ComponentActivity() {
                     },
                     onSetKeepScreenOn = { keepOn ->
                         desiredKeepScreenOn = keepOn
-                        applyKeepScreenOn(keepOn)
-                    },
-                    onSetAllowNonFocusableOnInput = { allowed ->
-                        canSuppressFocusOnInput = allowed
-                        if (!allowed) {
-                            clearInputActivityState()
-                        } else if (isTouchDown) {
-                            mainHandler.removeCallbacks(clearInputActivityRunnable)
-                            isInputActivityActive = true
-                        }
-                        if (isActivityStarted) {
-                            syncWindowFlagsIfInteractive()
-                        }
+                        syncKeepScreenOnFlag()
                     },
                     onOpenSettings = {
                         startActivity(Intent(Settings.ACTION_ACCESSIBILITY_SETTINGS))
@@ -348,11 +411,13 @@ class MainActivity : ComponentActivity() {
 
     private fun onExternalDisplayDetected() {
         if (isExitingFromUnplug) return
+        pendingExitAfterUnlock = false
+        mainHandler.removeCallbacks(deferredPostUnlockExitRunnable)
         if (isUnplugConfirmationPending) {
             isUnplugConfirmationPending = false
             mainHandler.removeCallbacks(confirmUnplugExitRunnable)
-            syncWindowFlagsIfInteractive()
         }
+        syncKeepScreenOnFlag()
         scheduleArmUnplugExitIfNeeded()
     }
 
@@ -367,47 +432,23 @@ class MainActivity : ComponentActivity() {
         if (!isUnplugExitArmed || isExitingFromUnplug) return
         if (CursorOverlayManager.hasConnectedExternalDisplay(displayManager)) return
 
-        // Restore normal phone window flags immediately so locking right after unplugging is safe,
-        // then confirm after a short debounce that no Desktop Mode replacement display appeared.
-        isUnplugConfirmationPending = true
         restoreNormalPhoneWindowFlags()
+        hidePhoneSoftInput()
+        TouchpadAccessibilityService.instance?.dismissKeyboardSession()
         TouchpadAccessibilityService.instance?.syncSoftKeyboardMode()
 
+        if (!isPhoneInteractiveAndUnlocked()) {
+            isUnplugConfirmationPending = false
+            mainHandler.removeCallbacks(confirmUnplugExitRunnable)
+            pendingExitAfterUnlock = true
+            TouchpadAccessibilityService.setMainActivityStarted(false)
+            return
+        }
+
+        // Confirm after a short debounce that no Desktop Mode replacement display appeared.
+        isUnplugConfirmationPending = true
         mainHandler.removeCallbacks(confirmUnplugExitRunnable)
         mainHandler.postDelayed(confirmUnplugExitRunnable, UNPLUG_CONFIRM_DELAY_MS)
-    }
-
-    private fun onActiveInputDetected() {
-        if (!canSuppressFocusOnInput) return
-        mainHandler.removeCallbacks(clearInputActivityRunnable)
-        if (!isInputActivityActive) {
-            isInputActivityActive = true
-            syncWindowFlagsIfInteractive()
-        }
-    }
-
-    private fun scheduleClearInputActivityIfNeeded() {
-        if (!isInputActivityActive) return
-        mainHandler.removeCallbacks(clearInputActivityRunnable)
-        mainHandler.postDelayed(clearInputActivityRunnable, INPUT_IDLE_CLEAR_DELAY_MS)
-    }
-
-    private fun clearInputActivityState() {
-        isTouchDown = false
-        isInputActivityActive = false
-        mainHandler.removeCallbacks(clearInputActivityRunnable)
-    }
-
-    private fun applyWindowFocusable(focusable: Boolean) {
-        if (isExitingFromUnplug && !focusable) return
-        if (appliedWindowFocusable != focusable) {
-            appliedWindowFocusable = focusable
-            if (focusable) {
-                window.clearFlags(WindowManager.LayoutParams.FLAG_NOT_FOCUSABLE)
-            } else {
-                window.addFlags(WindowManager.LayoutParams.FLAG_NOT_FOCUSABLE)
-            }
-        }
     }
 
     private fun applyKeepScreenOn(keepOn: Boolean) {
@@ -420,68 +461,46 @@ class MainActivity : ComponentActivity() {
     }
 
     private fun restoreNormalPhoneWindowFlags() {
-        clearInputActivityState()
-        appliedWindowFocusable = true
-        window.clearFlags(
-            WindowManager.LayoutParams.FLAG_NOT_FOCUSABLE or
-                WindowManager.LayoutParams.FLAG_KEEP_SCREEN_ON
-        )
+        window.clearFlags(WindowManager.LayoutParams.FLAG_KEEP_SCREEN_ON)
     }
 
-    private fun syncWindowFlagsIfInteractive() {
-        if (isExitingFromUnplug || isUnplugConfirmationPending || !isActivityStarted) {
-            if (isUnplugConfirmationPending || isExitingFromUnplug) {
-                restoreNormalPhoneWindowFlags()
-            }
-            return
-        }
-        val powerManager = getSystemService(PowerManager::class.java)
-        val keyguardManager = getSystemService(KeyguardManager::class.java)
-        if (powerManager?.isInteractive == false || keyguardManager?.isKeyguardLocked == true) {
+    private fun syncKeepScreenOnFlag() {
+        if (isExitingFromUnplug ||
+            isUnplugConfirmationPending ||
+            pendingExitAfterUnlock ||
+            !isActivityStarted ||
+            !isPhoneInteractiveAndUnlocked()
+        ) {
             restoreNormalPhoneWindowFlags()
             return
         }
-        val shouldWindowBeFocusable = !(canSuppressFocusOnInput && isInputActivityActive)
-        applyWindowFocusable(shouldWindowBeFocusable)
         applyKeepScreenOn(desiredKeepScreenOn)
     }
 
     private fun exitAppOnDisplayUnplugged() {
         if (isExitingFromUnplug || isFinishing || isDestroyed) return
-        isExitingFromUnplug = true
-        isUnplugConfirmationPending = false
-        mainHandler.removeCallbacks(armUnplugExitRunnable)
-        mainHandler.removeCallbacks(confirmUnplugExitRunnable)
-        val wasStarted = isActivityStarted
-        isActivityStarted = false
 
         restoreNormalPhoneWindowFlags()
-
-        runCatching {
-            val imm = getSystemService(InputMethodManager::class.java)
-            imm?.hideSoftInputFromWindow(window.decorView.windowToken, 0)
-        }
-
+        hidePhoneSoftInput()
+        TouchpadAccessibilityService.instance?.dismissKeyboardSession()
         TouchpadAccessibilityService.setMainActivityStarted(false)
         TouchpadAccessibilityService.notifyExternalDisplayUnplugged()
 
-        val keyguardManager = getSystemService(KeyguardManager::class.java)
-        val powerManager = getSystemService(PowerManager::class.java)
-        val canNavigateHome = wasStarted &&
-            (keyguardManager?.isKeyguardLocked != true) &&
-            (powerManager?.isInteractive != false)
-
-        if (canNavigateHome) {
-            runCatching {
-                val homeIntent = Intent(Intent.ACTION_MAIN).apply {
-                    addCategory(Intent.CATEGORY_HOME)
-                    flags = Intent.FLAG_ACTIVITY_NEW_TASK
-                }
-                val options = ActivityOptions.makeBasic()
-                    .setLaunchDisplayId(Display.DEFAULT_DISPLAY)
-                startActivity(homeIntent, options.toBundle())
-            }
+        // Never finish or manipulate tasks while the phone is asleep or Keyguard is showing,
+        // so ShellTransitions / KeyguardTransitionHandler is never interrupted.
+        if (!isPhoneInteractiveAndUnlocked()) {
+            isUnplugConfirmationPending = false
+            pendingExitAfterUnlock = true
+            return
         }
+
+        isExitingFromUnplug = true
+        isUnplugConfirmationPending = false
+        pendingExitAfterUnlock = false
+        mainHandler.removeCallbacks(armUnplugExitRunnable)
+        mainHandler.removeCallbacks(confirmUnplugExitRunnable)
+        mainHandler.removeCallbacks(deferredPostUnlockExitRunnable)
+        isActivityStarted = false
 
         finishAndRemoveTask()
     }
@@ -493,8 +512,11 @@ class MainActivity : ComponentActivity() {
         /** Debounce window to ignore transient Mirror -> Desktop display swaps while connected. */
         private const val UNPLUG_CONFIRM_DELAY_MS = 650L
 
-        /** Idle timeout after input ends before clearing FLAG_NOT_FOCUSABLE again. */
-        private const val INPUT_IDLE_CLEAR_DELAY_MS = 600L
+        /** Post-unlock settle delay before auto-closing an unplugged session. */
+        private const val POST_UNLOCK_EXIT_DELAY_MS = 320L
+
+        /** Post-unlock settle delay before re-activating Desktop Mode session state. */
+        private const val POST_UNLOCK_RESUME_SETTLE_MS = 240L
     }
 }
 
@@ -503,7 +525,6 @@ fun TouchpadScreen(
     gestureController: GestureController,
     onExternalDisplayConnected: () -> Unit,
     onSetKeepScreenOn: (Boolean) -> Unit,
-    onSetAllowNonFocusableOnInput: (Boolean) -> Unit,
     onOpenSettings: () -> Unit,
     onSetPortraitOrientationLock: (Boolean) -> Unit = {}
 ) {
@@ -533,20 +554,6 @@ fun TouchpadScreen(
     val isDesktopReady = isServiceActive && externalDisplay != null
     val activeTextSession = textSession
     val isKeyboardRelayVisible = isDesktopReady && activeTextSession != null
-
-    // Keep FLAG_NOT_FOCUSABLE cleared when idle, and only allow setting it during active touchpad
-    // input when Desktop Mode is ready and neither Gboard relay nor a dialog needs phone focus.
-    val allowNonFocusableOnInput = isDesktopReady && !isKeyboardRelayVisible && !showDisclosure
-
-    SideEffect {
-        onSetAllowNonFocusableOnInput(allowNonFocusableOnInput)
-    }
-
-    DisposableEffect(Unit) {
-        onDispose {
-            onSetAllowNonFocusableOnInput(false)
-        }
-    }
 
     DisposableEffect(isDesktopReady) {
         onSetKeepScreenOn(isDesktopReady)
@@ -654,9 +661,6 @@ fun TouchpadScreen(
                         isDragging = isDragging,
                         isKeyboardOpen = isKeyboardRelayVisible,
                         gestureController = gestureController,
-                        onPreparePhoneFocusForKeyboard = {
-                            onSetAllowNonFocusableOnInput(false)
-                        }
                     )
                 }
             }
@@ -1440,7 +1444,6 @@ private fun TrackpadButtonBar(
     isDragging: Boolean,
     isKeyboardOpen: Boolean,
     gestureController: GestureController,
-    onPreparePhoneFocusForKeyboard: () -> Unit
 ) {
     val haptic = LocalHapticFeedback.current
     val view = LocalView.current
@@ -1568,11 +1571,8 @@ private fun TrackpadButtonBar(
                 if (isKeyboardOpen) {
                     gestureController.onDismissKeyboard()
                     view.performHapticFeedback(android.view.HapticFeedbackConstants.CLOCK_TICK)
-                } else {
-                    onPreparePhoneFocusForKeyboard()
-                    if (gestureController.onRequestKeyboard()) {
-                        view.performHapticFeedback(android.view.HapticFeedbackConstants.CLOCK_TICK)
-                    }
+                } else if (gestureController.onRequestKeyboard()) {
+                    view.performHapticFeedback(android.view.HapticFeedbackConstants.CLOCK_TICK)
                 }
             }
         )

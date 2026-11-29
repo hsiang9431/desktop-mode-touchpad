@@ -5,14 +5,20 @@ import android.accessibilityservice.AccessibilityServiceInfo
 import android.accessibilityservice.GestureDescription
 import android.accessibilityservice.InputMethod
 import android.app.ActivityOptions
+import android.app.KeyguardManager
+import android.content.BroadcastReceiver
 import android.content.ComponentName
+import android.content.Context
 import android.content.Intent
+import android.content.IntentFilter
 import android.content.pm.PackageManager
 import android.graphics.Path
 import android.graphics.Rect
+import android.hardware.display.DisplayManager
 import android.os.Build
 import android.os.Handler
 import android.os.Looper
+import android.os.PowerManager
 import android.os.SystemClock
 import android.view.Display
 import android.view.KeyEvent
@@ -44,7 +50,68 @@ class TouchpadAccessibilityService : AccessibilityService() {
     private val mainHandler = Handler(Looper.getMainLooper())
     private lateinit var overlayManager: CursorOverlayManager
 
-    private var isPhoneKeyboardAllowed = false
+    private val displayManager: DisplayManager? by lazy(LazyThreadSafetyMode.NONE) {
+        getSystemService(DisplayManager::class.java)
+    }
+    private val powerManager: PowerManager? by lazy(LazyThreadSafetyMode.NONE) {
+        getSystemService(PowerManager::class.java)
+    }
+    private val keyguardManager: KeyguardManager? by lazy(LazyThreadSafetyMode.NONE) {
+        getSystemService(KeyguardManager::class.java)
+    }
+
+    private var isPhoneImeReadyToShow = false
+    private var isTopFocusOnExternalDisplay = false
+    private var isPhoneWindowFocused = false
+    private var phoneFocusProtectUntilUptimeMs = 0L
+    private var isScreenInteractive = true
+    private var isAwaitingPostUnlockSettle = false
+    private var isScreenReceiverRegistered = false
+    private var appliedDesktopAccessibilityFlags = false
+
+    private val postUnlockSettleRunnable = Runnable {
+        isAwaitingPostUnlockSettle = false
+        syncServiceSessionState()
+    }
+
+    private val screenStateReceiver = object : BroadcastReceiver() {
+        override fun onReceive(context: Context?, intent: Intent?) {
+            when (intent?.action) {
+                Intent.ACTION_SCREEN_OFF -> {
+                    isScreenInteractive = false
+                    isAwaitingPostUnlockSettle = false
+                    mainHandler.removeCallbacks(postUnlockSettleRunnable)
+                    suspendDesktopSessionForLockOrBackground()
+                }
+                Intent.ACTION_SCREEN_ON -> {
+                    isScreenInteractive = powerManager?.isInteractive != false
+                    val locked = keyguardManager?.isKeyguardLocked == true ||
+                        keyguardManager?.isDeviceLocked == true
+                    if (locked) {
+                        isAwaitingPostUnlockSettle = true
+                        mainHandler.removeCallbacks(postUnlockSettleRunnable)
+                        suspendDesktopSessionForLockOrBackground()
+                    } else {
+                        isAwaitingPostUnlockSettle = true
+                        mainHandler.removeCallbacks(postUnlockSettleRunnable)
+                        mainHandler.postDelayed(
+                            postUnlockSettleRunnable,
+                            POST_UNLOCK_SETTLE_DELAY_MS,
+                        )
+                    }
+                }
+                Intent.ACTION_USER_PRESENT -> {
+                    isScreenInteractive = powerManager?.isInteractive != false
+                    isAwaitingPostUnlockSettle = true
+                    mainHandler.removeCallbacks(postUnlockSettleRunnable)
+                    mainHandler.postDelayed(
+                        postUnlockSettleRunnable,
+                        POST_UNLOCK_SETTLE_DELAY_MS,
+                    )
+                }
+            }
+        }
+    }
 
     private val showModeListener = SoftKeyboardController.OnShowModeChangedListener { _, showMode ->
         if (shouldSuppressExternalSoftKeyboard() && (showMode != SHOW_MODE_HIDDEN)) {
@@ -56,13 +123,42 @@ class TouchpadAccessibilityService : AccessibilityService() {
         ExternalTextBridge(
             service = this,
             dispatchInternalTap = { displayId, x, y -> performRawTap(displayId, x, y) },
-            onSuppressExternalSoftKeyboard = { suppressExternalSoftKeyboard() },
-            onAllowPhoneSoftKeyboard = { allowPhoneSoftKeyboard() },
+            onSuppressExternalSoftKeyboard = { lockExternalSoftKeyboardHidden() },
+            onExternalEditorInputStarted = { _, restarting, duringDirectAction ->
+                if (shouldDesktopSessionBeActive()) {
+                    val now = SystemClock.uptimeMillis()
+                    val phoneOwnsOrReclaimingIme = (_textSession.value != null) &&
+                        !externalTextBridge.isInternalExternalTapInFlight() &&
+                        (duringDirectAction ||
+                            restarting ||
+                            isPhoneWindowFocused ||
+                            now < phoneFocusProtectUntilUptimeMs)
+                    if (phoneOwnsOrReclaimingIme) {
+                        // Phone owns or just reclaimed IME focus while external view refreshed its
+                        // InputConnection. Keep SHOW_MODE_AUTO on the phone so Gboard stays open.
+                    } else {
+                        isTopFocusOnExternalDisplay = true
+                        isPhoneImeReadyToShow = false
+                        syncSoftKeyboardMode()
+                    }
+                }
+            },
+            onPhoneAppInputStarted = {
+                isTopFocusOnExternalDisplay = false
+                if (_textSession.value != null && shouldDesktopSessionBeActive()) {
+                    isPhoneImeReadyToShow = true
+                    phoneFocusProtectUntilUptimeMs =
+                        SystemClock.uptimeMillis() + PHONE_FOCUS_PROTECT_WINDOW_MS
+                }
+                syncSoftKeyboardMode()
+            },
+            isPhoneRelayWindowFocused = ::isPhoneRelayWindowFocused,
         )
     }
 
     private var isDragRequested = false
     private var activeDragStroke: GestureDescription.StrokeDescription? = null
+    private var isDragReleaseInFlight = false
     private var lastDragX = 0f
     private var lastDragY = 0f
     private var dragDisplayId = Display.INVALID_DISPLAY
@@ -71,6 +167,7 @@ class TouchpadAccessibilityService : AccessibilityService() {
 
     private var isScrollRequested = false
     private var activeScrollStroke: GestureDescription.StrokeDescription? = null
+    private var isScrollReleaseInFlight = false
     private var lastScrollX = 0f
     private var lastScrollY = 0f
     private var pendingScrollX = 0f
@@ -82,6 +179,7 @@ class TouchpadAccessibilityService : AccessibilityService() {
     private var isPinchRequested = false
     private var activePinchStroke1: GestureDescription.StrokeDescription? = null
     private var activePinchStroke2: GestureDescription.StrokeDescription? = null
+    private var isPinchReleaseInFlight = false
     private var pinchFocalX = 0f
     private var pinchFocalY = 0f
     private var currentPinchHalfSpan = 0f
@@ -96,6 +194,8 @@ class TouchpadAccessibilityService : AccessibilityService() {
     private var pinchDisplayId = Display.INVALID_DISPLAY
     private var pinchGeneration = 0
     private var pinchRestartCount = 0
+
+    private var isOverviewGestureActive = false
 
     private enum class SliceEndMode {
         CONTINUE,
@@ -125,15 +225,29 @@ class TouchpadAccessibilityService : AccessibilityService() {
 
     override fun onServiceConnected() {
         super.onServiceConnected()
-        configureAccessibilityFlags()
+        isScreenInteractive = powerManager?.isInteractive != false
+        isAwaitingPostUnlockSettle = false
+
+        val filter = IntentFilter().apply {
+            addAction(Intent.ACTION_SCREEN_OFF)
+            addAction(Intent.ACTION_SCREEN_ON)
+            addAction(Intent.ACTION_USER_PRESENT)
+        }
+        runCatching {
+            registerReceiver(screenStateReceiver, filter)
+            isScreenReceiverRegistered = true
+        }
 
         overlayManager = CursorOverlayManager(
             service = this,
+            onExternalDisplayAvailable = { syncServiceSessionState() },
             onAllExternalDisplaysLost = { handleExternalDisplayDisconnected() },
         )
         overlayManager.start()
         instance = this
         _isConnected.value = true
+
+        syncServiceSessionState()
 
         runCatching {
             softKeyboardController.addOnShowModeChangedListener(showModeListener, mainHandler)
@@ -143,7 +257,11 @@ class TouchpadAccessibilityService : AccessibilityService() {
             overlayManager.displayInfo.collect { info ->
                 _externalDisplay.value = info
                 if (info == null) {
-                    handleExternalDisplayDisconnected(notifyActivityListener = false)
+                    if (!hasAnyConnectedExternalDisplay()) {
+                        handleExternalDisplayDisconnected(notifyActivityListener = false)
+                    } else {
+                        syncSoftKeyboardMode()
+                    }
                 } else {
                     scheduleHoverInspection(delayMs = 80L)
                     syncSoftKeyboardMode()
@@ -154,23 +272,178 @@ class TouchpadAccessibilityService : AccessibilityService() {
         serviceScope.launch {
             externalTextBridge.session.collect { session ->
                 _textSession.value = session
-                isPhoneKeyboardAllowed = (session != null)
+                if (session == null) {
+                    isPhoneImeReadyToShow = false
+                }
                 syncSoftKeyboardMode()
             }
         }
     }
 
-    private fun configureAccessibilityFlags() {
-        val info = serviceInfo ?: return
-        var desiredFlags = info.flags or
-            AccessibilityServiceInfo.DEFAULT or
-            AccessibilityServiceInfo.FLAG_RETRIEVE_INTERACTIVE_WINDOWS or
-            AccessibilityServiceInfo.FLAG_REPORT_VIEW_IDS
-        if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.TIRAMISU) {
-            desiredFlags = desiredFlags or AccessibilityServiceInfo.FLAG_INPUT_METHOD_EDITOR
+    private fun syncDynamicServiceInfo(enableDesktopFeatures: Boolean) {
+        val info = runCatching { serviceInfo }.getOrNull() ?: return
+        var desiredFlags = 0
+        if (enableDesktopFeatures) {
+            desiredFlags = AccessibilityServiceInfo.DEFAULT or
+                AccessibilityServiceInfo.FLAG_RETRIEVE_INTERACTIVE_WINDOWS or
+                AccessibilityServiceInfo.FLAG_REPORT_VIEW_IDS
+            if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.TIRAMISU) {
+                desiredFlags = desiredFlags or AccessibilityServiceInfo.FLAG_INPUT_METHOD_EDITOR
+            }
+        }
+        if (appliedDesktopAccessibilityFlags == enableDesktopFeatures &&
+            info.flags == desiredFlags
+        ) {
+            return
         }
         info.flags = desiredFlags
-        serviceInfo = info
+        runCatching {
+            serviceInfo = info
+            appliedDesktopAccessibilityFlags = enableDesktopFeatures
+        }
+    }
+
+    fun isPhoneInteractiveAndUnlocked(): Boolean {
+        if (!isScreenInteractive || isAwaitingPostUnlockSettle) return false
+        if (powerManager?.isInteractive == false) return false
+        if (keyguardManager?.isKeyguardLocked == true ||
+            keyguardManager?.isDeviceLocked == true
+        ) {
+            return false
+        }
+        return true
+    }
+
+    private fun hasAnyConnectedExternalDisplay(): Boolean {
+        val dm = displayManager ?: return false
+        return CursorOverlayManager.hasConnectedExternalDisplay(dm)
+    }
+
+    private fun isDisplayStillPresent(displayId: Int): Boolean {
+        if (displayId == Display.DEFAULT_DISPLAY || displayId == Display.INVALID_DISPLAY) {
+            return false
+        }
+        return displayManager?.getDisplay(displayId) != null
+    }
+
+    private fun shouldDesktopSessionBeActive(): Boolean {
+        return isMainActivityStarted &&
+            isPhoneInteractiveAndUnlocked() &&
+            hasAnyConnectedExternalDisplay()
+    }
+
+    fun isDesktopSessionReadyForKeyboard(): Boolean {
+        return shouldDesktopSessionBeActive() && !isOtherWindowFocusedOnPhoneDisplay()
+    }
+
+    fun isExternalDisplayHoldingFocus(): Boolean {
+        return isTopFocusOnExternalDisplay
+    }
+
+    fun isPhoneRelayWindowFocused(): Boolean {
+        return isPhoneWindowFocused
+    }
+
+    fun onPhoneDisplayTouchedByUser() {
+        isTopFocusOnExternalDisplay = false
+        if (_textSession.value != null && shouldDesktopSessionBeActive()) {
+            isPhoneImeReadyToShow = true
+            phoneFocusProtectUntilUptimeMs =
+                SystemClock.uptimeMillis() + PHONE_FOCUS_PROTECT_WINDOW_MS
+            syncSoftKeyboardMode()
+        }
+    }
+
+    fun prepareForPhoneRefocus() {
+        isPhoneImeReadyToShow = false
+        applySoftKeyboardShowMode(SHOW_MODE_HIDDEN)
+    }
+
+    fun onPhoneActivityRefocused() {
+        if (_textSession.value != null && shouldDesktopSessionBeActive()) {
+            isTopFocusOnExternalDisplay = false
+            isPhoneImeReadyToShow = true
+            phoneFocusProtectUntilUptimeMs =
+                SystemClock.uptimeMillis() + PHONE_FOCUS_PROTECT_WINDOW_MS
+            applySoftKeyboardShowMode(SHOW_MODE_AUTO)
+        }
+    }
+
+    fun onPhoneRelayWindowFocusChanged(hasFocus: Boolean) {
+        isPhoneWindowFocused = hasFocus
+        if (hasFocus) {
+            onPhoneActivityRefocused()
+        } else {
+            phoneFocusProtectUntilUptimeMs = 0L
+            isPhoneImeReadyToShow = false
+            syncSoftKeyboardMode()
+        }
+    }
+
+    fun markPhoneRelayReadyToShowIme() {
+        onPhoneActivityRefocused()
+    }
+
+    internal fun syncServiceSessionState() {
+        if (shouldDesktopSessionBeActive()) {
+            syncDynamicServiceInfo(enableDesktopFeatures = true)
+            if (::overlayManager.isInitialized) {
+                overlayManager.setSessionAllowed(true)
+            }
+            syncSoftKeyboardMode()
+        } else {
+            suspendDesktopSessionForLockOrBackground()
+        }
+    }
+
+    private fun requestGracefulGestureRelease() {
+        isDragRequested = false
+        if (activeDragStroke == null && !isDragReleaseInFlight) {
+            resetDragState()
+        } else {
+            if (::overlayManager.isInitialized) {
+                overlayManager.setDraggingVisual(isDragging = false)
+            }
+            _isDragging.value = false
+        }
+
+        isScrollRequested = false
+        pendingScrollX = 0f
+        pendingScrollY = 0f
+        if (activeScrollStroke == null && !isScrollReleaseInFlight) {
+            resetScrollState()
+        } else if (::overlayManager.isInitialized) {
+            overlayManager.setScrollingVisual(isScrolling = false)
+        }
+
+        isPinchRequested = false
+        pendingPinchScale = 1f
+        if (activePinchStroke1 == null &&
+            activePinchStroke2 == null &&
+            !isPinchReleaseInFlight
+        ) {
+            resetPinchState()
+        } else if (::overlayManager.isInitialized) {
+            overlayManager.setPinchZoomVisual(null)
+        }
+    }
+
+    private fun suspendDesktopSessionForLockOrBackground() {
+        cancelPendingTapAutoOpen()
+        mainHandler.removeCallbacks(deferredHoverCheckRunnable)
+        isPhoneImeReadyToShow = false
+        isTopFocusOnExternalDisplay = false
+        isPhoneWindowFocused = false
+        phoneFocusProtectUntilUptimeMs = 0L
+        requestGracefulGestureRelease()
+        externalTextBridge.clearAll()
+        _textSession.value = null
+        if (::overlayManager.isInitialized) {
+            overlayManager.setSessionAllowed(false)
+        }
+        _externalDisplay.value = null
+        applySoftKeyboardShowMode(SHOW_MODE_AUTO)
+        syncDynamicServiceInfo(enableDesktopFeatures = false)
     }
 
     override fun onAccessibilityEvent(event: AccessibilityEvent?) = Unit
@@ -195,15 +468,25 @@ class TouchpadAccessibilityService : AccessibilityService() {
     private fun cleanup() {
         cancelPendingTapAutoOpen()
         mainHandler.removeCallbacks(deferredHoverCheckRunnable)
+        mainHandler.removeCallbacks(postUnlockSettleRunnable)
+        if (isScreenReceiverRegistered) {
+            isScreenReceiverRegistered = false
+            runCatching { unregisterReceiver(screenStateReceiver) }
+        }
         resetDragState()
         resetScrollState()
         resetPinchState()
-        isPhoneKeyboardAllowed = false
+        isOverviewGestureActive = false
+        isPhoneImeReadyToShow = false
+        isTopFocusOnExternalDisplay = false
+        isPhoneWindowFocused = false
+        phoneFocusProtectUntilUptimeMs = 0L
         externalTextBridge.clearAll()
         runCatching {
             softKeyboardController.removeOnShowModeChangedListener(showModeListener)
             softKeyboardController.showMode = SHOW_MODE_AUTO
         }
+        syncDynamicServiceInfo(enableDesktopFeatures = false)
         if (::overlayManager.isInitialized) {
             overlayManager.stop()
         }
@@ -216,28 +499,33 @@ class TouchpadAccessibilityService : AccessibilityService() {
     internal fun handleExternalDisplayDisconnected(notifyActivityListener: Boolean = true) {
         cancelPendingTapAutoOpen()
         mainHandler.removeCallbacks(deferredHoverCheckRunnable)
-        isPhoneKeyboardAllowed = false
+        isPhoneImeReadyToShow = false
+        isTopFocusOnExternalDisplay = false
+        isPhoneWindowFocused = false
+        phoneFocusProtectUntilUptimeMs = 0L
         resetDragState()
         resetScrollState()
         resetPinchState()
+        isOverviewGestureActive = false
         externalTextBridge.clearAll()
-        if (::overlayManager.isInitialized && overlayManager.activeDisplayId != Display.INVALID_DISPLAY) {
-            overlayManager.syncTargetDisplay()
+        if (::overlayManager.isInitialized) {
+            overlayManager.setSessionAllowed(false)
         }
         _externalDisplay.value = null
         _textSession.value = null
         applySoftKeyboardShowMode(SHOW_MODE_AUTO)
+        syncDynamicServiceInfo(enableDesktopFeatures = false)
         if (notifyActivityListener) {
             onExternalDisplayUnpluggedListener?.invoke()
         }
     }
 
     private fun shouldSuppressExternalSoftKeyboard(): Boolean {
-        return (_externalDisplay.value != null) &&
-            (activeTargetDisplayId() != null) &&
-            isMainActivityStarted &&
-            !isPhoneKeyboardAllowed &&
-            (_textSession.value == null)
+        if (!shouldDesktopSessionBeActive()) return false
+        val allowPhoneImeNow = (_textSession.value != null) &&
+            isPhoneImeReadyToShow &&
+            !isTopFocusOnExternalDisplay
+        return !allowPhoneImeNow
     }
 
     private fun applySoftKeyboardShowMode(desiredMode: Int) {
@@ -257,17 +545,21 @@ class TouchpadAccessibilityService : AccessibilityService() {
         applySoftKeyboardShowMode(desired)
     }
 
-    fun suppressExternalSoftKeyboard() {
-        if (_textSession.value != null) return
-        isPhoneKeyboardAllowed = false
+    private fun lockExternalSoftKeyboardHidden() {
+        isPhoneImeReadyToShow = false
         syncSoftKeyboardMode()
     }
 
-    fun allowPhoneSoftKeyboard() {
-        if (_externalDisplay.value != null) {
-            isPhoneKeyboardAllowed = true
-        }
-        applySoftKeyboardShowMode(SHOW_MODE_AUTO)
+    private fun onBeforeExternalDisplayInteraction() {
+        phoneFocusProtectUntilUptimeMs = 0L
+        isTopFocusOnExternalDisplay = true
+        isPhoneImeReadyToShow = false
+        syncSoftKeyboardMode()
+    }
+
+    fun suppressExternalSoftKeyboard() {
+        if (_textSession.value != null) return
+        lockExternalSoftKeyboardHidden()
     }
 
     private fun cancelPendingTapAutoOpen() {
@@ -276,6 +568,7 @@ class TouchpadAccessibilityService : AccessibilityService() {
     }
 
     fun requestManualKeyboard(): Boolean {
+        if (!shouldDesktopSessionBeActive()) return false
         cancelPendingTapAutoOpen()
         val displayId = activeTargetDisplayId() ?: return false
         val (cursorX, cursorY) = getCursorPosition()
@@ -284,7 +577,7 @@ class TouchpadAccessibilityService : AccessibilityService() {
 
     fun dismissKeyboardSession() {
         cancelPendingTapAutoOpen()
-        isPhoneKeyboardAllowed = false
+        isPhoneImeReadyToShow = false
         externalTextBridge.dismissKeyboardSession()
     }
 
@@ -293,9 +586,10 @@ class TouchpadAccessibilityService : AccessibilityService() {
         sendEnterAfter: Boolean,
         closeKeyboardAfter: Boolean = false,
     ) {
+        if (!shouldDesktopSessionBeActive()) return
         if (closeKeyboardAfter) {
             cancelPendingTapAutoOpen()
-            isPhoneKeyboardAllowed = false
+            isPhoneImeReadyToShow = false
         }
         externalTextBridge.forceInputIntoSelectedBox(
             text = text,
@@ -305,10 +599,12 @@ class TouchpadAccessibilityService : AccessibilityService() {
     }
 
     fun clearSelectedBox() {
+        if (!shouldDesktopSessionBeActive()) return
         externalTextBridge.clearSelectedBox()
     }
 
     fun sendBackspaceToSelectedBox() {
+        if (!shouldDesktopSessionBeActive()) return
         externalTextBridge.sendBackspaceToSelectedBox()
     }
 
@@ -317,7 +613,7 @@ class TouchpadAccessibilityService : AccessibilityService() {
     }
 
     fun moveCursor(deltaX: Float, deltaY: Float) {
-        if (!::overlayManager.isInitialized) return
+        if (!::overlayManager.isInitialized || !shouldDesktopSessionBeActive()) return
         cursorPositionVersion++
         overlayManager.updateCursorPosition(deltaX, deltaY)
         if (!hasActiveContinuousGesture()) {
@@ -326,7 +622,7 @@ class TouchpadAccessibilityService : AccessibilityService() {
     }
 
     fun centerCursor() {
-        if (!::overlayManager.isInitialized) return
+        if (!::overlayManager.isInitialized || !shouldDesktopSessionBeActive()) return
         cursorPositionVersion++
         overlayManager.centerCursor()
         scheduleHoverInspection(delayMs = 30L)
@@ -337,27 +633,18 @@ class TouchpadAccessibilityService : AccessibilityService() {
         return overlayManager.getCursorCoordinates()
     }
 
-    private fun isAnotherGestureRequested(): Boolean {
-        return isDragRequested || (activeDragStroke != null) || isScrollRequested || isPinchRequested
-    }
-
-    private fun clearFinishedAuxiliaryGestures() {
-        if (!isScrollRequested && (activeScrollStroke != null)) {
-            resetScrollState()
-        }
-        if (!isPinchRequested && (activePinchStroke1 != null || activePinchStroke2 != null)) {
-            resetPinchState()
-        }
+    private fun isAnyGestureInFlightOrRequested(): Boolean {
+        return isDragActive() || isScrollActive() || isPinchActive() || isOverviewGestureActive
     }
 
     fun hasActiveContinuousGesture(): Boolean {
-        return isDragActive() || isScrollActive() || isPinchActive()
+        return isDragActive() || isScrollActive() || isPinchActive() || isOverviewGestureActive
     }
 
     fun performTap(x: Float, y: Float): Boolean {
+        if (!shouldDesktopSessionBeActive()) return false
         val displayId = activeTargetDisplayId() ?: return false
-        if (isAnotherGestureRequested()) return false
-        clearFinishedAuxiliaryGestures()
+        if (isAnyGestureInFlightOrRequested()) return false
 
         val gen = ++tapAutoOpenGeneration
         val (clampedX, clampedY) = clampToDisplay(x, y)
@@ -376,7 +663,7 @@ class TouchpadAccessibilityService : AccessibilityService() {
             if (!tapCompleted || !styleResolved) return
             if (clickedWithTextCursor &&
                 (_textSession.value == null) &&
-                isMainActivityStarted &&
+                shouldDesktopSessionBeActive() &&
                 (activeTargetDisplayId() == displayId)
             ) {
                 externalTextBridge.scheduleAutoOpenAfterExternalTap(displayId, clampedX, clampedY)
@@ -399,6 +686,7 @@ class TouchpadAccessibilityService : AccessibilityService() {
                 mainHandler.post {
                     if (resolvedStyle != null &&
                         ::overlayManager.isInitialized &&
+                        shouldDesktopSessionBeActive() &&
                         activeTargetDisplayId() == displayId
                     ) {
                         overlayManager.setHoverCursorStyle(resolvedStyle)
@@ -415,6 +703,7 @@ class TouchpadAccessibilityService : AccessibilityService() {
             }
         }
 
+        onBeforeExternalDisplayInteraction()
         externalTextBridge.onBeforeExternalTap(displayId, clampedX, clampedY)
         val path = Path().apply { moveTo(clampedX, clampedY) }
         val stroke = GestureDescription.StrokeDescription(path, 0L, TAP_DURATION_MS)
@@ -443,11 +732,9 @@ class TouchpadAccessibilityService : AccessibilityService() {
     }
 
     private fun performRawTap(displayId: Int, x: Float, y: Float): Boolean {
-        if (isAnotherGestureRequested()) return false
-        clearFinishedAuxiliaryGestures()
-        if (_textSession.value == null) {
-            suppressExternalSoftKeyboard()
-        }
+        if (!shouldDesktopSessionBeActive() || !isDisplayStillPresent(displayId)) return false
+        if (isAnyGestureInFlightOrRequested()) return false
+        onBeforeExternalDisplayInteraction()
         val (clampedX, clampedY) = clampToDisplay(x, y)
         val path = Path().apply { moveTo(clampedX, clampedY) }
         val stroke = GestureDescription.StrokeDescription(path, 0L, TAP_DURATION_MS)
@@ -455,14 +742,12 @@ class TouchpadAccessibilityService : AccessibilityService() {
     }
 
     fun performContextClick(x: Float, y: Float): Boolean {
+        if (!shouldDesktopSessionBeActive()) return false
         val displayId = activeTargetDisplayId() ?: return false
-        if (isAnotherGestureRequested()) return false
+        if (isAnyGestureInFlightOrRequested()) return false
         cancelPendingTapAutoOpen()
-        clearFinishedAuxiliaryGestures()
 
-        if (_textSession.value == null) {
-            suppressExternalSoftKeyboard()
-        }
+        onBeforeExternalDisplayInteraction()
         overlayManager.notifyContextClickVisual()
         val (clampedX, clampedY) = clampToDisplay(x, y)
         val path = Path().apply { moveTo(clampedX, clampedY) }
@@ -478,22 +763,30 @@ class TouchpadAccessibilityService : AccessibilityService() {
         return dispatched
     }
 
-    fun isDragActive(): Boolean = isDragRequested || (activeDragStroke != null)
+    fun isDragActive(): Boolean {
+        return isDragRequested || (activeDragStroke != null) || isDragReleaseInFlight
+    }
 
-    fun isScrollActive(): Boolean = isScrollRequested || (activeScrollStroke != null)
+    fun isScrollActive(): Boolean {
+        return isScrollRequested || (activeScrollStroke != null) || isScrollReleaseInFlight
+    }
 
-    fun isPinchActive(): Boolean = isPinchRequested || (activePinchStroke1 != null)
+    fun isPinchActive(): Boolean {
+        return isPinchRequested || (activePinchStroke1 != null) || isPinchReleaseInFlight
+    }
 
     fun startDrag(): Boolean {
+        if (!shouldDesktopSessionBeActive()) return false
         val displayId = activeTargetDisplayId() ?: return false
         if (isDragRequested) return true
+        if (isScrollActive() || isPinchActive() || isOverviewGestureActive) {
+            endScroll()
+            endPinch()
+            return false
+        }
 
         cancelPendingTapAutoOpen()
-        if (_textSession.value == null) {
-            suppressExternalSoftKeyboard()
-        }
-        resetScrollState()
-        resetPinchState()
+        onBeforeExternalDisplayInteraction()
 
         isDragRequested = true
         overlayManager.setDraggingVisual(isDragging = true)
@@ -514,6 +807,7 @@ class TouchpadAccessibilityService : AccessibilityService() {
 
         dragGeneration++
         dragDisplayId = displayId
+        isDragReleaseInFlight = false
         lastDragX = startX
         lastDragY = startY
 
@@ -553,14 +847,27 @@ class TouchpadAccessibilityService : AccessibilityService() {
             object : GestureResultCallback() {
                 override fun onCompleted(gestureDescription: GestureDescription?) {
                     if (generation != dragGeneration) return
-                    if (isFinalRelease || (activeDragStroke == null) || (activeTargetDisplayId() != displayId)) {
+                    if (isFinalRelease || !isDisplayStillPresent(displayId)) {
+                        resetDragState()
+                        return
+                    }
+                    if (activeDragStroke == null) {
                         resetDragState()
                         return
                     }
 
                     dragRestartCount = 0
-                    val (rawX, rawY) = overlayManager.getCursorCoordinates()
-                    val (targetX, targetY) = clampToDisplay(rawX, rawY)
+                    val sessionActive = shouldDesktopSessionBeActive() &&
+                        (activeTargetDisplayId() == displayId)
+                    val keepHolding = isDragRequested && sessionActive
+
+                    val (targetX, targetY) = if (keepHolding && ::overlayManager.isInitialized) {
+                        val (rawX, rawY) = overlayManager.getCursorCoordinates()
+                        clampToDisplay(rawX, rawY)
+                    } else {
+                        Pair(lastDragX, lastDragY)
+                    }
+
                     val segmentPath = Path().apply {
                         moveTo(lastDragX, lastDragY)
                         lineTo(targetX, targetY)
@@ -568,7 +875,6 @@ class TouchpadAccessibilityService : AccessibilityService() {
                     lastDragX = targetX
                     lastDragY = targetY
 
-                    val keepHolding = isDragRequested
                     val nextStroke = try {
                         stroke.continueStroke(
                             segmentPath,
@@ -582,6 +888,7 @@ class TouchpadAccessibilityService : AccessibilityService() {
                     }
 
                     activeDragStroke = if (keepHolding) nextStroke else null
+                    isDragReleaseInFlight = !keepHolding
                     dispatchDragSlice(
                         displayId = displayId,
                         stroke = nextStroke,
@@ -594,6 +901,7 @@ class TouchpadAccessibilityService : AccessibilityService() {
                     if (generation != dragGeneration) return
                     if (!isFinalRelease &&
                         isDragRequested &&
+                        shouldDesktopSessionBeActive() &&
                         (activeTargetDisplayId() == displayId) &&
                         (dragRestartCount < MAX_DRAG_RESTARTS)
                     ) {
@@ -621,6 +929,7 @@ class TouchpadAccessibilityService : AccessibilityService() {
         dragRestartCount = 0
         isDragRequested = false
         activeDragStroke = null
+        isDragReleaseInFlight = false
         dragDisplayId = Display.INVALID_DISPLAY
         if (::overlayManager.isInitialized) {
             overlayManager.setDraggingVisual(isDragging = false)
@@ -629,16 +938,14 @@ class TouchpadAccessibilityService : AccessibilityService() {
     }
 
     fun startScroll(initialDeltaX: Float = 0f, initialDeltaY: Float = 0f): Boolean {
+        if (!shouldDesktopSessionBeActive()) return false
         val displayId = activeTargetDisplayId() ?: return false
-        if (isDragActive() || isPinchRequested) return false
+        if (isDragActive() || isPinchActive() || isOverviewGestureActive) {
+            endPinch()
+            return false
+        }
         cancelPendingTapAutoOpen()
-        if (activePinchStroke1 != null || activePinchStroke2 != null) {
-            resetPinchState()
-        }
-
-        if (_textSession.value == null) {
-            suppressExternalSoftKeyboard()
-        }
+        onBeforeExternalDisplayInteraction()
 
         pendingScrollX = (pendingScrollX + initialDeltaX)
             .coerceIn(-MAX_PENDING_SCROLL_PX, MAX_PENDING_SCROLL_PX)
@@ -658,7 +965,8 @@ class TouchpadAccessibilityService : AccessibilityService() {
     }
 
     fun enqueueScroll(deltaX: Float, deltaY: Float) {
-        if (isDragActive() || isPinchRequested) return
+        if (!shouldDesktopSessionBeActive()) return
+        if (isDragActive() || isPinchActive() || isOverviewGestureActive) return
         val displayId = activeTargetDisplayId() ?: return
 
         pendingScrollX = (pendingScrollX + deltaX)
@@ -668,7 +976,7 @@ class TouchpadAccessibilityService : AccessibilityService() {
 
         if (isScrollRequested) {
             overlayManager.setScrollingVisual(isScrolling = true)
-            if (activeScrollStroke == null) {
+            if (activeScrollStroke == null && !isScrollReleaseInFlight) {
                 beginScrollStroke(displayId)
             }
         }
@@ -677,7 +985,7 @@ class TouchpadAccessibilityService : AccessibilityService() {
     fun endScroll() {
         if (!isScrollRequested) return
         isScrollRequested = false
-        if (activeScrollStroke == null) {
+        if (activeScrollStroke == null && !isScrollReleaseInFlight) {
             resetScrollState()
         }
         scheduleHoverInspection(delayMs = 120L)
@@ -711,6 +1019,7 @@ class TouchpadAccessibilityService : AccessibilityService() {
 
         scrollGeneration++
         scrollDisplayId = displayId
+        isScrollReleaseInFlight = false
         lastScrollX = targetX
         lastScrollY = targetY
 
@@ -744,10 +1053,13 @@ class TouchpadAccessibilityService : AccessibilityService() {
             object : GestureResultCallback() {
                 override fun onCompleted(gestureDescription: GestureDescription?) {
                     if (generation != scrollGeneration) return
-                    if (activeTargetDisplayId() != displayId) {
+                    if (!isDisplayStillPresent(displayId)) {
                         resetScrollState()
                         return
                     }
+
+                    val sessionActive = shouldDesktopSessionBeActive() &&
+                        (activeTargetDisplayId() == displayId)
 
                     when (endMode) {
                         SliceEndMode.FINAL_RELEASE -> {
@@ -755,8 +1067,9 @@ class TouchpadAccessibilityService : AccessibilityService() {
                             return
                         }
                         SliceEndMode.REANCHOR -> {
-                            if (isScrollRequested) {
+                            if (isScrollRequested && sessionActive) {
                                 activeScrollStroke = null
+                                isScrollReleaseInFlight = false
                                 beginScrollStroke(displayId)
                             } else {
                                 resetScrollState()
@@ -772,30 +1085,42 @@ class TouchpadAccessibilityService : AccessibilityService() {
                     }
 
                     scrollRestartCount = 0
-                    val (width, height) = overlayManager.getDisplayDimensions()
-                    val minCoord = SCROLL_EDGE_MARGIN_PX
-                    val maxX = (width - SCROLL_EDGE_MARGIN_PX).coerceAtLeast(minCoord + 1f)
-                    val maxY = (height - SCROLL_EDGE_MARGIN_PX).coerceAtLeast(minCoord + 1f)
+                    val keepRequested = isScrollRequested && sessionActive
+                    val (targetX, targetY, blockedByEdge) = if (keepRequested &&
+                        ::overlayManager.isInitialized
+                    ) {
+                        val (width, height) = overlayManager.getDisplayDimensions()
+                        val minCoord = SCROLL_EDGE_MARGIN_PX
+                        val maxX = (width - SCROLL_EDGE_MARGIN_PX).coerceAtLeast(minCoord + 1f)
+                        val maxY = (height - SCROLL_EDGE_MARGIN_PX).coerceAtLeast(minCoord + 1f)
 
-                    val desiredDx = pendingScrollX.coerceIn(-SINGLE_SCROLL_SLICE_PX, SINGLE_SCROLL_SLICE_PX)
-                    val desiredDy = pendingScrollY.coerceIn(-SINGLE_SCROLL_SLICE_PX, SINGLE_SCROLL_SLICE_PX)
-                    val targetX = (lastScrollX + desiredDx).coerceIn(minCoord, maxX)
-                    val targetY = (lastScrollY + desiredDy).coerceIn(minCoord, maxY)
-                    val actualDx = targetX - lastScrollX
-                    val actualDy = targetY - lastScrollY
+                        val desiredDx = pendingScrollX.coerceIn(
+                            -SINGLE_SCROLL_SLICE_PX,
+                            SINGLE_SCROLL_SLICE_PX,
+                        )
+                        val desiredDy = pendingScrollY.coerceIn(
+                            -SINGLE_SCROLL_SLICE_PX,
+                            SINGLE_SCROLL_SLICE_PX,
+                        )
+                        val tx = (lastScrollX + desiredDx).coerceIn(minCoord, maxX)
+                        val ty = (lastScrollY + desiredDy).coerceIn(minCoord, maxY)
+                        val actualDx = tx - lastScrollX
+                        val actualDy = ty - lastScrollY
 
-                    pendingScrollX -= actualDx
-                    pendingScrollY -= actualDy
+                        pendingScrollX -= actualDx
+                        pendingScrollY -= actualDy
 
-                    val blockedByEdge = (abs(desiredDx - actualDx) > 2f) ||
-                        (abs(desiredDy - actualDy) > 2f)
+                        val edgeHit = (abs(desiredDx - actualDx) > 2f) ||
+                            (abs(desiredDy - actualDy) > 2f)
+                        Triple(tx, ty, edgeHit)
+                    } else {
+                        pendingScrollX = 0f
+                        pendingScrollY = 0f
+                        Triple(lastScrollX, lastScrollY, false)
+                    }
 
                     val nextEndMode = when {
-                        !isScrollRequested -> {
-                            pendingScrollX = 0f
-                            pendingScrollY = 0f
-                            SliceEndMode.FINAL_RELEASE
-                        }
+                        !keepRequested -> SliceEndMode.FINAL_RELEASE
                         blockedByEdge -> SliceEndMode.REANCHOR
                         else -> SliceEndMode.CONTINUE
                     }
@@ -821,6 +1146,7 @@ class TouchpadAccessibilityService : AccessibilityService() {
                     }
 
                     activeScrollStroke = if (willContinue) nextStroke else null
+                    isScrollReleaseInFlight = !willContinue
                     dispatchScrollSlice(
                         displayId = displayId,
                         stroke = nextStroke,
@@ -833,6 +1159,7 @@ class TouchpadAccessibilityService : AccessibilityService() {
                     if (generation != scrollGeneration) return
                     if ((endMode == SliceEndMode.CONTINUE) &&
                         isScrollRequested &&
+                        shouldDesktopSessionBeActive() &&
                         (activeTargetDisplayId() == displayId) &&
                         (scrollRestartCount < MAX_SCROLL_RESTARTS)
                     ) {
@@ -860,6 +1187,7 @@ class TouchpadAccessibilityService : AccessibilityService() {
         scrollRestartCount = 0
         isScrollRequested = false
         activeScrollStroke = null
+        isScrollReleaseInFlight = false
         pendingScrollX = 0f
         pendingScrollY = 0f
         scrollDisplayId = Display.INVALID_DISPLAY
@@ -869,16 +1197,14 @@ class TouchpadAccessibilityService : AccessibilityService() {
     }
 
     fun startPinch(initialScaleFactor: Float = 1f): Boolean {
+        if (!shouldDesktopSessionBeActive()) return false
         val displayId = activeTargetDisplayId() ?: return false
-        if (isDragActive() || isScrollRequested) return false
+        if (isDragActive() || isScrollActive() || isOverviewGestureActive) {
+            endScroll()
+            return false
+        }
         cancelPendingTapAutoOpen()
-        if (activeScrollStroke != null) {
-            resetScrollState()
-        }
-
-        if (_textSession.value == null) {
-            suppressExternalSoftKeyboard()
-        }
+        onBeforeExternalDisplayInteraction()
 
         pendingPinchScale = (pendingPinchScale * initialScaleFactor)
             .coerceIn(MIN_PENDING_PINCH_SCALE, MAX_PENDING_PINCH_SCALE)
@@ -899,7 +1225,8 @@ class TouchpadAccessibilityService : AccessibilityService() {
     }
 
     fun enqueuePinchZoom(scaleFactor: Float) {
-        if (isDragActive() || isScrollRequested) return
+        if (!shouldDesktopSessionBeActive()) return
+        if (isDragActive() || isScrollActive() || isOverviewGestureActive) return
         val displayId = activeTargetDisplayId() ?: return
 
         pendingPinchScale = (pendingPinchScale * scaleFactor)
@@ -910,7 +1237,9 @@ class TouchpadAccessibilityService : AccessibilityService() {
                 scaleFactor > 1.002f -> overlayManager.setPinchZoomVisual(CursorStyle.ZOOM_IN)
                 scaleFactor < 0.998f -> overlayManager.setPinchZoomVisual(CursorStyle.ZOOM_OUT)
             }
-            if (activePinchStroke1 == null || activePinchStroke2 == null) {
+            if ((activePinchStroke1 == null || activePinchStroke2 == null) &&
+                !isPinchReleaseInFlight
+            ) {
                 beginPinchStroke(displayId)
             }
         }
@@ -919,7 +1248,7 @@ class TouchpadAccessibilityService : AccessibilityService() {
     fun endPinch() {
         if (!isPinchRequested) return
         isPinchRequested = false
-        if (activePinchStroke1 == null || activePinchStroke2 == null) {
+        if (activePinchStroke1 == null && activePinchStroke2 == null && !isPinchReleaseInFlight) {
             resetPinchState()
         }
         scheduleHoverInspection(delayMs = 120L)
@@ -933,9 +1262,11 @@ class TouchpadAccessibilityService : AccessibilityService() {
         displayHeight: Int,
     ): Rect {
         val fullBounds = Rect(0, 0, displayWidth, displayHeight)
-        if (Build.VERSION.SDK_INT < Build.VERSION_CODES.R) return fullBounds
+        if (Build.VERSION.SDK_INT < Build.VERSION_CODES.R || !appliedDesktopAccessibilityFlags) {
+            return fullBounds
+        }
 
-        val windows = windowsOnAllDisplays[displayId]
+        val windows = runCatching { windowsOnAllDisplays[displayId] }.getOrNull()
             .orEmpty()
             .filter { win ->
                 win.type != AccessibilityWindowInfo.TYPE_ACCESSIBILITY_OVERLAY &&
@@ -1035,6 +1366,7 @@ class TouchpadAccessibilityService : AccessibilityService() {
 
         pinchGeneration++
         pinchDisplayId = displayId
+        isPinchReleaseInFlight = false
         currentPinchHalfSpan = targetHalfSpan
         lastPinchP1X = targetPts[0]
         lastPinchP1Y = targetPts[1]
@@ -1091,10 +1423,13 @@ class TouchpadAccessibilityService : AccessibilityService() {
             object : GestureResultCallback() {
                 override fun onCompleted(gestureDescription: GestureDescription?) {
                     if (generation != pinchGeneration) return
-                    if (activeTargetDisplayId() != displayId) {
+                    if (!isDisplayStillPresent(displayId)) {
                         resetPinchState()
                         return
                     }
+
+                    val sessionActive = shouldDesktopSessionBeActive() &&
+                        (activeTargetDisplayId() == displayId)
 
                     when (endMode) {
                         SliceEndMode.FINAL_RELEASE -> {
@@ -1102,9 +1437,10 @@ class TouchpadAccessibilityService : AccessibilityService() {
                             return
                         }
                         SliceEndMode.REANCHOR -> {
-                            if (isPinchRequested) {
+                            if (isPinchRequested && sessionActive) {
                                 activePinchStroke1 = null
                                 activePinchStroke2 = null
+                                isPinchReleaseInFlight = false
                                 beginPinchStroke(displayId)
                             } else {
                                 resetPinchState()
@@ -1120,29 +1456,42 @@ class TouchpadAccessibilityService : AccessibilityService() {
                     }
 
                     pinchRestartCount = 0
-                    val desiredScale = pendingPinchScale.coerceIn(
-                        MIN_SLICE_PINCH_SCALE,
-                        MAX_SLICE_PINCH_SCALE,
-                    )
-                    val targetHalfSpan = (currentPinchHalfSpan * desiredScale)
-                        .coerceIn(minPinchHalfSpan, maxPinchHalfSpan)
-                    val actualScale = if (currentPinchHalfSpan > 1f) {
-                        targetHalfSpan / currentPinchHalfSpan
+                    val keepRequested = isPinchRequested && sessionActive
+                    val desiredScale = if (keepRequested) {
+                        pendingPinchScale.coerceIn(
+                            MIN_SLICE_PINCH_SCALE,
+                            MAX_SLICE_PINCH_SCALE,
+                        )
                     } else {
                         1f
                     }
-                    if (actualScale > 0.05f) {
-                        pendingPinchScale = (pendingPinchScale / actualScale)
-                            .coerceIn(MIN_PENDING_PINCH_SCALE, MAX_PENDING_PINCH_SCALE)
+                    val targetHalfSpan = if (keepRequested) {
+                        (currentPinchHalfSpan * desiredScale)
+                            .coerceIn(minPinchHalfSpan, maxPinchHalfSpan)
+                    } else {
+                        currentPinchHalfSpan
+                    }
+                    if (keepRequested) {
+                        val actualScale = if (currentPinchHalfSpan > 1f) {
+                            targetHalfSpan / currentPinchHalfSpan
+                        } else {
+                            1f
+                        }
+                        if (actualScale > 0.05f) {
+                            pendingPinchScale = (pendingPinchScale / actualScale)
+                                .coerceIn(MIN_PENDING_PINCH_SCALE, MAX_PENDING_PINCH_SCALE)
+                        }
                     }
 
-                    val hitMinWhileZoomingOut = (targetHalfSpan <= minPinchHalfSpan + 0.5f) &&
+                    val hitMinWhileZoomingOut = keepRequested &&
+                        (targetHalfSpan <= minPinchHalfSpan + 0.5f) &&
                         (desiredScale < 0.985f)
-                    val hitMaxWhileZoomingIn = (targetHalfSpan >= maxPinchHalfSpan - 0.5f) &&
+                    val hitMaxWhileZoomingIn = keepRequested &&
+                        (targetHalfSpan >= maxPinchHalfSpan - 0.5f) &&
                         (desiredScale > 1.015f)
 
                     val nextEndMode = when {
-                        !isPinchRequested -> {
+                        !keepRequested -> {
                             pendingPinchScale = 1f
                             SliceEndMode.FINAL_RELEASE
                         }
@@ -1185,6 +1534,7 @@ class TouchpadAccessibilityService : AccessibilityService() {
 
                     activePinchStroke1 = if (willContinue) nextStroke1 else null
                     activePinchStroke2 = if (willContinue) nextStroke2 else null
+                    isPinchReleaseInFlight = !willContinue
                     dispatchPinchSlice(
                         displayId = displayId,
                         stroke1 = nextStroke1,
@@ -1198,6 +1548,7 @@ class TouchpadAccessibilityService : AccessibilityService() {
                     if (generation != pinchGeneration) return
                     if ((endMode == SliceEndMode.CONTINUE) &&
                         isPinchRequested &&
+                        shouldDesktopSessionBeActive() &&
                         (activeTargetDisplayId() == displayId) &&
                         (pinchRestartCount < MAX_PINCH_RESTARTS)
                     ) {
@@ -1226,6 +1577,7 @@ class TouchpadAccessibilityService : AccessibilityService() {
         isPinchRequested = false
         activePinchStroke1 = null
         activePinchStroke2 = null
+        isPinchReleaseInFlight = false
         pendingPinchScale = 1f
         pinchDisplayId = Display.INVALID_DISPLAY
         if (::overlayManager.isInitialized) {
@@ -1238,11 +1590,10 @@ class TouchpadAccessibilityService : AccessibilityService() {
      * of the phone touchpad Activity on DEFAULT_DISPLAY.
      */
     fun performBack(): Boolean {
+        if (!shouldDesktopSessionBeActive()) return false
         val displayId = activeTargetDisplayId() ?: return false
         cancelPendingTapAutoOpen()
-        if (_textSession.value == null) {
-            suppressExternalSoftKeyboard()
-        }
+        onBeforeExternalDisplayInteraction()
 
         // 1. Click external display's own SystemUI / Taskbar Back button if present
         if (clickSystemNavButtonOnDisplay(displayId, SystemNavButton.BACK)) {
@@ -1280,11 +1631,10 @@ class TouchpadAccessibilityService : AccessibilityService() {
      * which Android routes to DEFAULT_DISPLAY and would minimize the phone app).
      */
     fun performHome(): Boolean {
+        if (!shouldDesktopSessionBeActive()) return false
         val displayId = activeTargetDisplayId() ?: return false
         cancelPendingTapAutoOpen()
-        if (_textSession.value == null) {
-            suppressExternalSoftKeyboard()
-        }
+        onBeforeExternalDisplayInteraction()
 
         // 1. Click external display's own SystemUI / Taskbar Home button if present
         if (clickSystemNavButtonOnDisplay(displayId, SystemNavButton.HOME)) {
@@ -1310,11 +1660,10 @@ class TouchpadAccessibilityService : AccessibilityService() {
      * Triggers App Switcher / Overview / Taskbar strictly on the connected external display.
      */
     fun performAppSwitch(): Boolean {
+        if (!shouldDesktopSessionBeActive()) return false
         val displayId = activeTargetDisplayId() ?: return false
         cancelPendingTapAutoOpen()
-        if (_textSession.value == null) {
-            suppressExternalSoftKeyboard()
-        }
+        onBeforeExternalDisplayInteraction()
 
         // 1. Click external display's own SystemUI / Taskbar Recents / Overview button if present
         if (clickSystemNavButtonOnDisplay(displayId, SystemNavButton.RECENTS)) {
@@ -1331,8 +1680,10 @@ class TouchpadAccessibilityService : AccessibilityService() {
     }
 
     private fun clickSystemNavButtonOnDisplay(displayId: Int, target: SystemNavButton): Boolean {
-        if (Build.VERSION.SDK_INT < Build.VERSION_CODES.R) return false
-        val displayWindows = windowsOnAllDisplays[displayId].orEmpty()
+        if (Build.VERSION.SDK_INT < Build.VERSION_CODES.R || !appliedDesktopAccessibilityFlags) {
+            return false
+        }
+        val displayWindows = runCatching { windowsOnAllDisplays[displayId] }.getOrNull().orEmpty()
         if (displayWindows.isEmpty()) return false
 
         val candidateWindows = displayWindows.filter { win ->
@@ -1425,22 +1776,46 @@ class TouchpadAccessibilityService : AccessibilityService() {
     }
 
     private fun isExternalDisplayTopFocused(displayId: Int): Boolean {
-        if (Build.VERSION.SDK_INT < Build.VERSION_CODES.R) return false
-        val externalWindows = windowsOnAllDisplays[displayId].orEmpty()
+        if (Build.VERSION.SDK_INT < Build.VERSION_CODES.R || !appliedDesktopAccessibilityFlags) {
+            return false
+        }
+        val externalWindows = runCatching { windowsOnAllDisplays[displayId] }.getOrNull().orEmpty()
         return externalWindows.any { win ->
             win.isFocused && win.root?.packageName?.toString() != packageName
         }
     }
 
     private fun isDefaultDisplayFocused(): Boolean {
-        if (Build.VERSION.SDK_INT < Build.VERSION_CODES.R) return true
-        val phoneWindows = windowsOnAllDisplays[Display.DEFAULT_DISPLAY].orEmpty()
+        if (Build.VERSION.SDK_INT < Build.VERSION_CODES.R || !appliedDesktopAccessibilityFlags) {
+            return true
+        }
+        val phoneWindows = runCatching { windowsOnAllDisplays[Display.DEFAULT_DISPLAY] }
+            .getOrNull()
+            .orEmpty()
         return phoneWindows.any { it.isFocused }
     }
 
+    fun isOtherWindowFocusedOnPhoneDisplay(): Boolean {
+        if (Build.VERSION.SDK_INT < Build.VERSION_CODES.R || !appliedDesktopAccessibilityFlags) {
+            return false
+        }
+        val phoneWindows = runCatching { windowsOnAllDisplays[Display.DEFAULT_DISPLAY] }
+            .getOrNull()
+            .orEmpty()
+        return phoneWindows.any { win ->
+            win.isFocused &&
+                win.type != AccessibilityWindowInfo.TYPE_INPUT_METHOD &&
+                win.type != AccessibilityWindowInfo.TYPE_ACCESSIBILITY_OVERLAY &&
+                win.root?.packageName?.toString()?.let { it != packageName } == true
+        }
+    }
+
     private fun getPackagesOnDisplay(displayId: Int): Set<String> {
-        if (Build.VERSION.SDK_INT < Build.VERSION_CODES.R) return emptySet()
-        return windowsOnAllDisplays[displayId]
+        if (Build.VERSION.SDK_INT < Build.VERSION_CODES.R || !appliedDesktopAccessibilityFlags) {
+            return emptySet()
+        }
+        return runCatching { windowsOnAllDisplays[displayId] }
+            .getOrNull()
             .orEmpty()
             .mapNotNull { it.root?.packageName?.toString() }
             .filter { it.isNotBlank() && it != packageName }
@@ -1448,6 +1823,7 @@ class TouchpadAccessibilityService : AccessibilityService() {
     }
 
     private fun launchSecondaryHomeOnDisplay(displayId: Int): Boolean {
+        if (!shouldDesktopSessionBeActive()) return false
         if (displayId == Display.DEFAULT_DISPLAY || displayId == Display.INVALID_DISPLAY) {
             return false
         }
@@ -1493,8 +1869,7 @@ class TouchpadAccessibilityService : AccessibilityService() {
 
     private fun dispatchEdgeBackGestureOnDisplay(displayId: Int): Boolean {
         if (Build.VERSION.SDK_INT < Build.VERSION_CODES.R) return false
-        if (isAnotherGestureRequested()) return false
-        clearFinishedAuxiliaryGestures()
+        if (!shouldDesktopSessionBeActive() || isAnyGestureInFlightOrRequested()) return false
         val (width, height) = overlayManager.getDisplayDimensions()
         val startX = 2f
         val endX = (width * 0.22f).coerceIn(90f, 240f).coerceAtMost((width - 2).toFloat())
@@ -1509,8 +1884,7 @@ class TouchpadAccessibilityService : AccessibilityService() {
 
     private fun dispatchBottomHomeSwipeOnDisplay(displayId: Int): Boolean {
         if (Build.VERSION.SDK_INT < Build.VERSION_CODES.R) return false
-        if (isAnotherGestureRequested()) return false
-        clearFinishedAuxiliaryGestures()
+        if (!shouldDesktopSessionBeActive() || isAnyGestureInFlightOrRequested()) return false
         val (width, height) = overlayManager.getDisplayDimensions()
         val centerX = (width * 0.5f).coerceAtLeast(2f)
         val startY = (height - 2).coerceAtLeast(10).toFloat()
@@ -1525,8 +1899,7 @@ class TouchpadAccessibilityService : AccessibilityService() {
 
     private fun dispatchOverviewSwipeHoldOnDisplay(displayId: Int): Boolean {
         if (Build.VERSION.SDK_INT < Build.VERSION_CODES.R) return false
-        if (isAnotherGestureRequested()) return false
-        clearFinishedAuxiliaryGestures()
+        if (!shouldDesktopSessionBeActive() || isAnyGestureInFlightOrRequested()) return false
         val (width, height) = overlayManager.getDisplayDimensions()
         val centerX = (width * 0.5f).coerceAtLeast(2f)
         val startY = (height - 2).coerceAtLeast(20).toFloat()
@@ -1543,30 +1916,61 @@ class TouchpadAccessibilityService : AccessibilityService() {
             /* willContinue = */ true,
         )
 
-        return dispatchGesture(
+        isOverviewGestureActive = true
+        val dispatched = dispatchGesture(
             createGestureBuilder(displayId).addStroke(swipeStroke).build(),
             object : GestureResultCallback() {
                 override fun onCompleted(gestureDescription: GestureDescription?) {
-                    if (activeTargetDisplayId() != displayId) return
+                    if (!isDisplayStillPresent(displayId)) {
+                        isOverviewGestureActive = false
+                        return
+                    }
+                    val sessionActive = shouldDesktopSessionBeActive() &&
+                        (activeTargetDisplayId() == displayId)
                     val holdPath = Path().apply {
                         moveTo(centerX, holdY)
                         lineTo(centerX, holdY)
                     }
+                    val holdDuration = if (sessionActive) 280L else 20L
                     val holdStroke = runCatching {
-                        swipeStroke.continueStroke(holdPath, 0L, 280L, false)
-                    }.getOrNull() ?: return
-                    dispatchGesture(
+                        swipeStroke.continueStroke(holdPath, 0L, holdDuration, false)
+                    }.getOrNull()
+                    if (holdStroke == null) {
+                        isOverviewGestureActive = false
+                        return
+                    }
+                    val holdDispatched = dispatchGesture(
                         createGestureBuilder(displayId).addStroke(holdStroke).build(),
-                        null,
-                        mainHandler
+                        object : GestureResultCallback() {
+                            override fun onCompleted(gestureDescription: GestureDescription?) {
+                                isOverviewGestureActive = false
+                            }
+
+                            override fun onCancelled(gestureDescription: GestureDescription?) {
+                                isOverviewGestureActive = false
+                            }
+                        },
+                        mainHandler,
                     )
+                    if (!holdDispatched) {
+                        isOverviewGestureActive = false
+                    }
+                }
+
+                override fun onCancelled(gestureDescription: GestureDescription?) {
+                    isOverviewGestureActive = false
                 }
             },
             mainHandler
         )
+        if (!dispatched) {
+            isOverviewGestureActive = false
+        }
+        return dispatched
     }
 
     private fun throttledHoverInspectionOnMove() {
+        if (!shouldDesktopSessionBeActive()) return
         val now = SystemClock.uptimeMillis()
         mainHandler.removeCallbacks(deferredHoverCheckRunnable)
         if (now - lastHoverDispatchUptimeMs >= HOVER_THROTTLE_MS) {
@@ -1578,11 +1982,17 @@ class TouchpadAccessibilityService : AccessibilityService() {
 
     private fun scheduleHoverInspection(delayMs: Long) {
         mainHandler.removeCallbacks(deferredHoverCheckRunnable)
+        if (!shouldDesktopSessionBeActive()) return
         mainHandler.postDelayed(deferredHoverCheckRunnable, delayMs)
     }
 
     private fun dispatchHoverInspectionNow() {
-        if (!::overlayManager.isInitialized) return
+        if (!::overlayManager.isInitialized ||
+            !shouldDesktopSessionBeActive() ||
+            !appliedDesktopAccessibilityFlags
+        ) {
+            return
+        }
         val displayId = activeTargetDisplayId() ?: return
         if (Build.VERSION.SDK_INT < Build.VERSION_CODES.R) return
         if (!isHoverInspectionRunning.compareAndSet(false, true)) return
@@ -1602,7 +2012,10 @@ class TouchpadAccessibilityService : AccessibilityService() {
                     displayHeight = dispH,
                 )
                 mainHandler.post {
-                    if (::overlayManager.isInitialized && activeTargetDisplayId() == displayId) {
+                    if (::overlayManager.isInitialized &&
+                        shouldDesktopSessionBeActive() &&
+                        activeTargetDisplayId() == displayId
+                    ) {
                         overlayManager.setHoverCursorStyle(style)
                         if (capturedVersion == cursorPositionVersion) {
                             inspectedCursorPositionVersion = capturedVersion
@@ -1625,7 +2038,8 @@ class TouchpadAccessibilityService : AccessibilityService() {
         displayWidth: Int,
         displayHeight: Int,
     ): CursorStyle {
-        val rawWindows = windowsOnAllDisplays[displayId].orEmpty()
+        if (!appliedDesktopAccessibilityFlags) return CursorStyle.ARROW
+        val rawWindows = runCatching { windowsOnAllDisplays[displayId] }.getOrNull().orEmpty()
         if (rawWindows.isEmpty()) return CursorStyle.ARROW
 
         val windows = rawWindows
@@ -1812,6 +2226,7 @@ class TouchpadAccessibilityService : AccessibilityService() {
 
     companion object {
         private const val TAP_DURATION_MS = 45L
+        private const val PHONE_FOCUS_PROTECT_WINDOW_MS = 650L
         private const val LONG_PRESS_DURATION_MS = 520L
         private const val DRAG_SLICE_DURATION_MS = 55L
         private const val DRAG_RELEASE_DURATION_MS = 25L
@@ -1838,6 +2253,7 @@ class TouchpadAccessibilityService : AccessibilityService() {
 
         private const val HOVER_THROTTLE_MS = 90L
         private const val HOVER_SETTLE_DELAY_MS = 65L
+        private const val POST_UNLOCK_SETTLE_DELAY_MS = 220L
         private const val FREEFORM_RESIZE_OUTSET_PX = 8
         private const val FREEFORM_EDGE_THRESHOLD_PX = 10
         private const val FREEFORM_CORNER_THRESHOLD_PX = 18
@@ -1866,8 +2282,12 @@ class TouchpadAccessibilityService : AccessibilityService() {
         private var isMainActivityStarted: Boolean = false
 
         fun setMainActivityStarted(started: Boolean) {
+            if (isMainActivityStarted == started) {
+                instance?.syncServiceSessionState()
+                return
+            }
             isMainActivityStarted = started
-            instance?.syncSoftKeyboardMode()
+            instance?.syncServiceSessionState()
         }
 
         fun notifyExternalDisplayUnplugged() {
