@@ -76,6 +76,7 @@ import androidx.compose.ui.Modifier
 import androidx.compose.ui.draw.clip
 import androidx.compose.ui.geometry.Offset
 import androidx.compose.ui.graphics.Color
+import androidx.compose.ui.graphics.graphicsLayer
 import androidx.compose.ui.hapticfeedback.HapticFeedbackType
 import androidx.compose.ui.input.pointer.PointerEventPass
 import androidx.compose.ui.input.pointer.pointerInput
@@ -378,23 +379,24 @@ fun TouchpadScreen(
     var threeFingerGesturesEnabled by remember {
         mutableStateOf(gestureController.threeFingerGesturesEnabled)
     }
-    var touchpadLandscape by remember {
-        mutableStateOf(gestureController.touchpadLandscape)
+    var touchpadRotationDegrees by remember {
+        mutableIntStateOf(gestureController.touchpadRotationDegrees)
     }
 
     val isDesktopReady = isServiceActive && externalDisplay != null
     val activeTextSession = textSession
     val isKeyboardRelayVisible = isDesktopReady && activeTextSession != null
+    val isTouchpadRotated = touchpadRotationDegrees != 0
 
     DisposableEffect(isDesktopReady) {
         onSetKeepScreenOn(isDesktopReady)
         onDispose { onSetKeepScreenOn(false) }
     }
 
-    DisposableEffect(touchpadLandscape) {
-        onSetPortraitOrientationLock(touchpadLandscape)
+    DisposableEffect(isTouchpadRotated) {
+        onSetPortraitOrientationLock(isTouchpadRotated)
         onDispose {
-            if (touchpadLandscape) {
+            if (isTouchpadRotated) {
                 onSetPortraitOrientationLock(false)
             }
         }
@@ -469,14 +471,16 @@ fun TouchpadScreen(
                             isServiceActive = isServiceActive,
                             externalDisplay = externalDisplay,
                             showOptions = showOptions,
-                            touchpadLandscape = touchpadLandscape,
+                            touchpadRotationDegrees = touchpadRotationDegrees,
                             onEnableServiceClick = { showDisclosure = true },
                             onCenterCursor = { gestureController.onCenterCursor() },
                             onToggleOptions = { showOptions = !showOptions },
-                            onToggleTouchpadLandscape = {
-                                val next = !touchpadLandscape
-                                touchpadLandscape = next
-                                gestureController.touchpadLandscape = next
+                            onRotateTouchpad = {
+                                val next = GestureController.normalizeRotationDegrees(
+                                    touchpadRotationDegrees + 90
+                                )
+                                touchpadRotationDegrees = next
+                                gestureController.touchpadRotationDegrees = next
                             }
                         )
 
@@ -517,7 +521,7 @@ fun TouchpadScreen(
                         isDesktopReady = isDesktopReady,
                         isDragging = isDragging,
                         threeFingerGesturesEnabled = threeFingerGesturesEnabled,
-                        isTouchpadLandscape = touchpadLandscape,
+                        touchpadRotationDegrees = touchpadRotationDegrees,
                         compactHint = isKeyboardRelayVisible
                     )
 
@@ -616,11 +620,11 @@ private fun StatusHeaderCard(
     isServiceActive: Boolean,
     externalDisplay: ExternalDisplayInfo?,
     showOptions: Boolean,
-    touchpadLandscape: Boolean,
+    touchpadRotationDegrees: Int,
     onEnableServiceClick: () -> Unit,
     onCenterCursor: () -> Unit,
     onToggleOptions: () -> Unit,
-    onToggleTouchpadLandscape: () -> Unit
+    onRotateTouchpad: () -> Unit
 ) {
     val isDesktopReady = isServiceActive && externalDisplay != null
 
@@ -684,8 +688,9 @@ private fun StatusHeaderCard(
                     SmallIconControlChip(
                         iconRes = R.drawable.ic_rotate_touchpad,
                         contentDescription = stringResource(R.string.btn_rotate_touchpad),
-                        active = touchpadLandscape,
-                        onClick = onToggleTouchpadLandscape
+                        active = touchpadRotationDegrees != 0,
+                        iconRotationDegrees = touchpadRotationDegrees.toFloat(),
+                        onClick = onRotateTouchpad
                     )
                 }
             }
@@ -750,6 +755,7 @@ private fun SmallIconControlChip(
     iconRes: Int,
     contentDescription: String,
     active: Boolean,
+    iconRotationDegrees: Float = 0f,
     onClick: () -> Unit
 ) {
     OutlinedButton(
@@ -767,7 +773,9 @@ private fun SmallIconControlChip(
         Icon(
             painter = painterResource(iconRes),
             contentDescription = contentDescription,
-            modifier = Modifier.size(16.dp),
+            modifier = Modifier
+                .size(16.dp)
+                .graphicsLayer { rotationZ = iconRotationDegrees },
             tint = if (active) Color(0xFF89B4FA) else Color(0xFF7F849C)
         )
     }
@@ -890,28 +898,42 @@ private fun TouchpadOptionsPanel(
     }
 }
 
-private fun rotateTouchpadDelta(delta: Offset, isTouchpadLandscape: Boolean): Offset {
-    return if (isTouchpadLandscape) {
-        Offset(x = delta.y, y = -delta.x)
-    } else {
-        delta
+private fun rotateTouchpadDelta(delta: Offset, rotationDegrees: Int): Offset {
+    return when (GestureController.normalizeRotationDegrees(rotationDegrees)) {
+        90 -> Offset(x = delta.y, y = -delta.x)
+        180 -> Offset(x = -delta.x, y = -delta.y)
+        270 -> Offset(x = -delta.y, y = delta.x)
+        else -> delta
     }
 }
 
-private fun Modifier.rotateLayout90Clockwise(): Modifier = layout { measurable, constraints ->
-    val swappedConstraints = Constraints(
-        minWidth = constraints.minHeight,
-        maxWidth = constraints.maxHeight,
-        minHeight = constraints.minWidth,
-        maxHeight = constraints.maxWidth
-    )
-    val placeable = measurable.measure(swappedConstraints)
-    layout(placeable.height, placeable.width) {
-        placeable.placeWithLayer(
-            x = (placeable.height - placeable.width) / 2,
-            y = (placeable.width - placeable.height) / 2
-        ) {
-            rotationZ = 90f
+private fun Modifier.rotateLayoutClockwise(rotationDegrees: Int): Modifier {
+    val normalized = GestureController.normalizeRotationDegrees(rotationDegrees)
+    if (normalized == 0) return this
+    return layout { measurable, constraints ->
+        if (normalized == 90 || normalized == 270) {
+            val swappedConstraints = Constraints(
+                minWidth = constraints.minHeight,
+                maxWidth = constraints.maxHeight,
+                minHeight = constraints.minWidth,
+                maxHeight = constraints.maxWidth
+            )
+            val placeable = measurable.measure(swappedConstraints)
+            layout(placeable.height, placeable.width) {
+                placeable.placeWithLayer(
+                    x = (placeable.height - placeable.width) / 2,
+                    y = (placeable.width - placeable.height) / 2
+                ) {
+                    rotationZ = normalized.toFloat()
+                }
+            }
+        } else {
+            val placeable = measurable.measure(constraints)
+            layout(placeable.width, placeable.height) {
+                placeable.placeWithLayer(0, 0) {
+                    rotationZ = normalized.toFloat()
+                }
+            }
         }
     }
 }
@@ -929,12 +951,12 @@ private fun DeXTouchpadSurface(
     isDesktopReady: Boolean,
     isDragging: Boolean,
     threeFingerGesturesEnabled: Boolean,
-    isTouchpadLandscape: Boolean,
+    touchpadRotationDegrees: Int,
     compactHint: Boolean
 ) {
     val haptic = LocalHapticFeedback.current
     val view = LocalView.current
-    val currentTouchpadLandscape by rememberUpdatedState(isTouchpadLandscape)
+    val currentTouchpadRotationDegrees by rememberUpdatedState(touchpadRotationDegrees)
 
     val borderColor = when {
         isDragging -> Color(0xFF89B4FA)
@@ -1059,7 +1081,7 @@ private fun DeXTouchpadSurface(
                                 if (tracked.previousPressed) {
                                     val delta = rotateTouchpadDelta(
                                         tracked.position - tracked.previousPosition,
-                                        currentTouchpadLandscape
+                                        currentTouchpadRotationDegrees
                                     )
                                     val stepDist = hypot(delta.x, delta.y)
                                     if (stepDist > 0f) {
@@ -1086,7 +1108,7 @@ private fun DeXTouchpadSurface(
                                     )
                                     val rotatedDelta = rotateTouchpadDelta(
                                         avgDelta,
-                                        currentTouchpadLandscape
+                                        currentTouchpadRotationDegrees
                                     )
                                     if (hypot(rotatedDelta.x, rotatedDelta.y) > 0f) {
                                         gestureController.onTwoFingerScroll(
@@ -1137,7 +1159,7 @@ private fun DeXTouchpadSurface(
                                 val change = activeChanges.first()
                                 val delta = rotateTouchpadDelta(
                                     change.position - change.previousPosition,
-                                    currentTouchpadLandscape
+                                    currentTouchpadRotationDegrees
                                 )
                                 val stepDist = hypot(delta.x, delta.y)
                                 val displacementFromDown = hypot(
@@ -1239,7 +1261,7 @@ private fun DeXTouchpadSurface(
                                             twoFingerMode = TwoFingerGestureMode.SCROLL
                                             val initialScrollDelta = rotateTouchpadDelta(
                                                 currentCentroid - startCentroid,
-                                                currentTouchpadLandscape
+                                                currentTouchpadRotationDegrees
                                             )
                                             gestureController.onTwoFingerScrollStart(
                                                 initialScrollDelta.x,
@@ -1258,7 +1280,7 @@ private fun DeXTouchpadSurface(
                                         }
                                         val totalDelta = rotateTouchpadDelta(
                                             currentCentroid - start3,
-                                            currentTouchpadLandscape
+                                            currentTouchpadRotationDegrees
                                         )
                                         if (!threeFingerSwipeTriggered &&
                                             abs(totalDelta.y) >= threeFingerSwipeThresholdPx &&
@@ -1333,15 +1355,19 @@ private fun DeXTouchpadSurface(
             },
         contentAlignment = Alignment.Center
     ) {
+        val normalizedRotation = GestureController.normalizeRotationDegrees(touchpadRotationDegrees)
         Column(
             horizontalAlignment = Alignment.CenterHorizontally,
-            modifier = if (isTouchpadLandscape) {
-                Modifier
-                    .rotateLayout90Clockwise()
-                    .padding(horizontal = 24.dp, vertical = 16.dp)
-            } else {
-                Modifier.padding(horizontal = 24.dp)
-            }
+            modifier = Modifier
+                .rotateLayoutClockwise(normalizedRotation)
+                .padding(
+                    horizontal = 24.dp,
+                    vertical = if (normalizedRotation == 90 || normalizedRotation == 270) {
+                        16.dp
+                    } else {
+                        0.dp
+                    }
+                )
         ) {
             Text(
                 text = stringResource(R.string.touchpad_title),

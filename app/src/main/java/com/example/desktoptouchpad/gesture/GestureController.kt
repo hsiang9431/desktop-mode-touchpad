@@ -35,10 +35,11 @@ class GestureController {
             prefs?.edit { putBoolean(KEY_THREE_FINGER_GESTURES, value) }
         }
 
-    var touchpadLandscape: Boolean = DEFAULT_TOUCHPAD_LANDSCAPE
+    var touchpadRotationDegrees: Int = DEFAULT_TOUCHPAD_ROTATION_DEGREES
         set(value) {
-            field = value
-            prefs?.edit { putBoolean(KEY_TOUCHPAD_LANDSCAPE, value) }
+            val normalized = normalizeRotationDegrees(value)
+            field = normalized
+            prefs?.edit { putInt(KEY_TOUCHPAD_ROTATION_DEGREES, normalized) }
         }
 
     fun attachContext(context: Context) {
@@ -50,7 +51,8 @@ class GestureController {
         naturalScrolling = sp.getBoolean(KEY_NATURAL_SCROLLING, DEFAULT_NATURAL_SCROLLING)
         threeFingerGesturesEnabled =
             sp.getBoolean(KEY_THREE_FINGER_GESTURES, DEFAULT_THREE_FINGER_GESTURES)
-        touchpadLandscape = sp.getBoolean(KEY_TOUCHPAD_LANDSCAPE, DEFAULT_TOUCHPAD_LANDSCAPE)
+        touchpadRotationDegrees =
+            sp.getInt(KEY_TOUCHPAD_ROTATION_DEGREES, DEFAULT_TOUCHPAD_ROTATION_DEGREES)
     }
 
     fun onMove(dx: Float, dy: Float, dtMillis: Long = 16L) {
@@ -193,7 +195,7 @@ class GestureController {
         private const val KEY_TAP_HOLD_DELAY_MS = "tap_hold_delay_ms"
         private const val KEY_NATURAL_SCROLLING = "natural_scrolling"
         private const val KEY_THREE_FINGER_GESTURES = "three_finger_gestures"
-        private const val KEY_TOUCHPAD_LANDSCAPE = "touchpad_landscape"
+        private const val KEY_TOUCHPAD_ROTATION_DEGREES = "touchpad_rotation_degrees"
         private const val KEY_IME_BOTTOM_PX = "ime_bottom_px"
         private const val PINCH_ZOOM_EXPONENT = 1.25f
 
@@ -203,6 +205,11 @@ class GestureController {
         const val MAX_TAP_HOLD_DELAY_MS = 600L
         const val DEFAULT_NATURAL_SCROLLING = true
         const val DEFAULT_THREE_FINGER_GESTURES = true
-        const val DEFAULT_TOUCHPAD_LANDSCAPE = false
+        const val DEFAULT_TOUCHPAD_ROTATION_DEGREES = 0
+
+        fun normalizeRotationDegrees(degrees: Int): Int {
+            val mod = ((degrees % 360) + 360) % 360
+            return (mod / 90) * 90
+        }
     }
 }
