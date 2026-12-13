@@ -11,13 +11,14 @@ A Samsung DeX-style phone touchpad and native Gboard text-input bridge for **And
 ### Desktop Trackpad & Pointer
 - **Android 14+ Full AOSP Vector Cursor Set**: Automatically detects connected secondary displays (`DisplayManager`) and renders the complete 25-icon AOSP desktop vector cursor set (`WindowManager.LayoutParams.TYPE_ACCESSIBILITY_OVERLAY`) via `CursorOverlayManager`, dynamically switching across arrow, hand, text/vertical-text I-beams, grab/grabbing hands, copy/alias/no-drop badges, help, animated wait spinner, cell/crosshair, zoom in/out, all-scroll, context menu, stylus handwriting, spot hover/touch/anchor, and horizontal/vertical/diagonal freeform window resize cursors with exact AOSP hotspot alignment.
 - **Multi-Touch Gestures, Action Bar & Persistent Options**:
-  - **1-finger move & tap**: DeX-style velocity-accelerated pointer movement and left-click on the external screen, with an adjustable **Pointer Sensitivity** slider (`0.5×`–`3.5×`).
+  - **1-finger move & tap**: DeX-style velocity-accelerated pointer movement and left-click on the external screen, with an adjustable **Pointer Speed** slider (`0.6×`–`3.5×`).
   - **Hold-to-Drag (Release-Locked)**: Engage drag via **tap & hold** on the touchpad (configurable **Tap & Hold Delay** slider from `200 ms`–`600 ms`) or holding the **Click / Drag** button. Continuous stroke chaining (`StrokeDescription.continueStroke`) and drag-owner tracking ensure dragging only ends when every finger holding the drag lifts.
-  - **2-finger scroll (Release-Locked)**: Continuous stroke-chained vertical & horizontal scrolling with a **Natural Scrolling** toggle that stays active until every finger lifts from the touchpad.
+  - **2-finger scroll (Release-Locked)**: Continuous stroke-chained vertical & horizontal scrolling with a **Natural Two-Finger Scroll** toggle that stays active until every finger lifts from the touchpad.
   - **2-finger pinch to zoom**: Smooth continuous zoom in/out centered at the external cursor position.
   - **2-finger tap / Right Click**: Secondary / right click at the cursor position via 2-finger tap or the **Right Click** button.
-  - **External-Only Navigation & 3-Finger Gestures**: **Back** and **Home** buttons plus **3-finger tap** (Back), **3-finger swipe down** (Home), and **3-finger swipe up** (App Switcher) target only the external display without minimizing the phone touchpad app. Includes a **3-Finger Gestures** toggle in **Options**, with all preferences persisted via `SharedPreferences`.
-- **OLED Dim Theme**: Pure-black low-luminance OLED interface with quick **Center** and **Options** controls in the status header and `FLAG_KEEP_SCREEN_ON` active while an external display is connected.
+  - **External-Only Navigation & 3-Finger Gestures**: **Back** and **Home** buttons plus **3-finger tap** (Back), **3-finger swipe down** (Home), and **3-finger swipe up** (App Switcher) target only the external display without minimizing the phone touchpad app. Includes a **Three-Finger Gestures** toggle in **Options**, with all preferences persisted via `SharedPreferences`.
+  - **Continuous 90° Touchpad Rotation**: Tap the rotate button in the status header to step clockwise through all four orientations (`0° → 90° → 180° → 270° → 0°`) so you can hold the phone sideways or upside-down (e.g., to keep USB-C cables out of the way). Remaps 1-finger movement, hold-to-drag, 2-finger scrolling, and 3-finger swipes, rotates the on-pad guide text, locks the Activity to portrait while rotated so system auto-rotate does not conflict, and persists the chosen angle via `SharedPreferences`.
+- **OLED Dim Theme**: Pure-black low-luminance OLED interface with quick **Center**, **Options**, and **Rotate Touchpad 90°** controls in the status header and `FLAG_KEEP_SCREEN_ON` active while an external display is connected.
 - **Plug-and-Play Display Lifecycle & Safe Unplug Exit**:
   - Supports opening the app **before or after** connecting a USB-C / HDMI / wireless display (gracefully handling HDMI/DisplayPort link-training blanking and Mirror → Desktop display transitions).
   - Automatically detaches the external overlay, restores normal phone window focusability and soft-keyboard mode (`SHOW_MODE_AUTO`), returns focus to the phone Home screen, and closes the app (`finishAndRemoveTask()`) when the external display is unplugged so phone lockscreen / Keyguard behavior is never disrupted.
@@ -58,7 +59,7 @@ app/src/main/
 │       ├── PhoneKeyboardRelayBar.kt           # Native EditText Gboard relay bar & IME inset lifecycle
 │       └── ProminentDisclosureDialog.kt       # Accessibility permission prominent disclosure
 └── res/
-    ├── drawable/                              # Android 14 cursor vectors & adaptive launcher icon layers
+    ├── drawable/                              # Android 14 cursor vectors, rotate icon & adaptive launcher icon layers
     └── mipmap-anydpi-v26/                     # Adaptive & monochrome themed launcher icons
 ```
 
