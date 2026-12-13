@@ -19,14 +19,15 @@ A Samsung DeX-style phone touchpad and native Gboard text-input bridge for **And
   - **External-Only Navigation & 3-Finger Gestures**: **Back** and **Home** buttons plus **3-finger tap** (Back), **3-finger swipe down** (Home), and **3-finger swipe up** (App Switcher) target only the external display without minimizing the phone touchpad app. Includes a **Three-Finger Gestures** toggle in **Options**, with all preferences persisted via `SharedPreferences`.
   - **Continuous 90° Touchpad Rotation**: Tap the rotate button in the status header to step clockwise through all four orientations (`0° → 90° → 180° → 270° → 0°`) so you can hold the phone sideways or upside-down (e.g., to keep USB-C cables out of the way). Remaps 1-finger movement, hold-to-drag, 2-finger scrolling, and 3-finger swipes, rotates the on-pad guide text, locks the Activity to portrait while rotated so system auto-rotate does not conflict, and persists the chosen angle via `SharedPreferences`.
 - **OLED Dim Theme**: Pure-black low-luminance OLED interface with quick **Center**, **Options**, and **Rotate Touchpad 90°** controls in the status header and `FLAG_KEEP_SCREEN_ON` active while an external display is connected.
-- **Plug-and-Play Display Lifecycle & Safe Unplug Exit**:
+- **Plug-and-Play Display Lifecycle**:
   - Supports opening the app **before or after** connecting a USB-C / HDMI / wireless display (gracefully handling HDMI/DisplayPort link-training blanking and Mirror → Desktop display transitions).
-  - Automatically detaches the external overlay, restores normal phone window focusability and soft-keyboard mode (`SHOW_MODE_AUTO`), returns focus to the phone Home screen, and closes the app (`finishAndRemoveTask()`) when the external display is unplugged so phone lockscreen / Keyguard behavior is never disrupted.
+  - Automatically detaches the external overlay, dismisses any active keyboard session, and restores normal phone window focusability and soft-keyboard mode (`SHOW_MODE_AUTO`) when the external display is unplugged without force-closing the app, keeping phone lockscreen / Keyguard behavior intact.
 
 ### Native Phone Keyboard Input for External Display
 - **Full Native Gboard Support**: Type uninterrupted in **any language** (English, CJK composition, emojis, swipe typing, voice dictation, clipboard) on your phone and send directly into your selected text box on the external monitor.
 - **Text-Cursor Click & Manual Activation**: Automatically opens on your phone when you click with a text-editing cursor (`TEXT` / `VERTICAL_TEXT` I-beam), or manually anytime via **Keyboard** — without popping up on regular arrow/hand clicks.
 - **External Onscreen Keyboard Suppression**: Automatically suppresses the onscreen soft keyboard on the external display (`SoftKeyboardController.SHOW_MODE_HIDDEN`) while letting Gboard run on the phone when requested.
+- **Fixed Keyboard Slot & One-Tap Reopen**: Reserves a constant bottom slot matching Gboard's persisted height (`SharedPreferences`) while a keyboard session is open so the touchpad, relay bar, and button bar never jump when Gboard toggles. If Gboard is not covering the slot, a clickable **"Tap to show Gboard"** card appears to bring Gboard back in one tap.
 - **Persistent Session Controls**:
   - **Insert**: Commits your typed text into the selected external text box (appending cleanly across consecutive inserts) and automatically keeps/restores Gboard open on the phone.
   - **Insert + Enter**: Inserts text, submits Enter/Search on single-line fields (or appends a `\n` newline in multi-line editors), and closes the phone keyboard.
@@ -74,7 +75,7 @@ app/src/main/
    ```
    Output APK: `app/build/outputs/apk/debug/app-debug.apk`
 3. Install on your phone, tap **Enable Accessibility Service**, accept the disclosure, and enable **Desktop Touchpad Service** in Android Accessibility Settings.
-4. Connect an external USB-C / HDMI / wireless Desktop Mode display (either before or after launching the app). Unplugging the external display automatically exits the touchpad app.
+4. Connect an external USB-C / HDMI / wireless Desktop Mode display (either before or after launching the app). Unplugging the external display automatically detaches the external cursor overlay and restores normal phone window and soft-keyboard settings.
 
 ---
 

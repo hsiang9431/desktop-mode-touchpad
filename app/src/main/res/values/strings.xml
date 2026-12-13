@@ -28,6 +28,7 @@
     <string name="label_three_finger_gestures">Three-Finger Gestures</string>
     <string name="keyboard_target_header">Send to %1$s</string>
     <string name="keyboard_placeholder">Type full text in any language, then tap Insert\u2026</string>
+    <string name="keyboard_slot_tap_hint">Tap to show Gboard</string>
     <string name="btn_kb_backspace">\u232B</string>
     <string name="btn_kb_clear">Clear</string>
     <string name="btn_kb_insert">Insert</string>

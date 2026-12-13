@@ -192,6 +192,16 @@ class GestureController {
         TouchpadAccessibilityService.instance?.dismissKeyboardSession()
     }
 
+    fun getCachedKeyboardBottomPx(): Int {
+        return prefs?.getInt(KEY_IME_BOTTOM_PX, 0) ?: 0
+    }
+
+    fun setCachedKeyboardBottomPx(bottomPx: Int) {
+        if (bottomPx <= 0) return
+        if (prefs?.getInt(KEY_IME_BOTTOM_PX, 0) == bottomPx) return
+        prefs?.edit { putInt(KEY_IME_BOTTOM_PX, bottomPx) }
+    }
+
     companion object {
         private const val PREFS_NAME = "touchpad_prefs"
         private const val KEY_SENSITIVITY = "sensitivity"
@@ -200,6 +210,7 @@ class GestureController {
         private const val KEY_THREE_FINGER_GESTURES = "three_finger_gestures"
         private const val KEY_TOUCHPAD_ROTATION_DEGREES = "touchpad_rotation_degrees"
         private const val KEY_LEGACY_TOUCHPAD_LANDSCAPE = "touchpad_landscape"
+        private const val KEY_IME_BOTTOM_PX = "ime_bottom_px"
         private const val PINCH_ZOOM_EXPONENT = 1.25f
 
         const val DEFAULT_SENSITIVITY = 1.6f

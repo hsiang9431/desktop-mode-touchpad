@@ -92,20 +92,63 @@ private fun Context.findActivity(): Activity? {
     return null
 }
 
-private fun showImeOnFocusedEditText(activity: Activity?, editText: RelayEditText) {
-    if (editText.isClosingKeyboard) return
-    TouchpadAccessibilityService.instance?.allowPhoneSoftKeyboard()
+private fun rebindEditTextFocusAndShowIme(
+    activity: Activity?,
+    editText: RelayEditText,
+    forceRestartInput: Boolean,
+): Boolean {
+    val savedSelStart = editText.selectionStart
+    val savedSelEnd = editText.selectionEnd
+    val imm = editText.context.getSystemService(Context.INPUT_METHOD_SERVICE) as InputMethodManager
+
     if (!editText.isFocused) {
         editText.requestFocus()
+    } else if (forceRestartInput && !imm.isActive(editText)) {
+        editText.clearFocus()
+        editText.requestFocus()
     }
+
+    val textLen = editText.text?.length ?: 0
+    if (textLen > 0) {
+        val s = savedSelStart.coerceIn(0, textLen)
+        val e = savedSelEnd.coerceIn(s, textLen)
+        editText.setSelection(s, e)
+    }
+
+    if (forceRestartInput || !imm.isActive(editText)) {
+        imm.restartInput(editText)
+    }
+    activity?.window?.let { win ->
+        WindowCompat.getInsetsController(win, editText).show(WindowInsetsCompat.Type.ime())
+    }
+    return imm.showSoftInput(editText, 0)
+}
+
+private fun showImeOnFocusedEditText(
+    activity: Activity?,
+    editText: RelayEditText,
+    forceRestartInput: Boolean = false,
+) {
+    if (editText.isClosingKeyboard) return
+    TouchpadAccessibilityService.instance?.allowPhoneSoftKeyboard()
+    rebindEditTextFocusAndShowIme(activity, editText, forceRestartInput)
     editText.postDelayed(
         {
             if (!editText.isAttachedToWindow || editText.isClosingKeyboard) return@postDelayed
-            activity?.window?.let { win ->
-                WindowCompat.getInsetsController(win, editText).show(WindowInsetsCompat.Type.ime())
+            TouchpadAccessibilityService.instance?.allowPhoneSoftKeyboard()
+            val shown = rebindEditTextFocusAndShowIme(activity, editText, forceRestartInput)
+            if (!shown && forceRestartInput) {
+                editText.postDelayed(
+                    {
+                        if (!editText.isAttachedToWindow || editText.isClosingKeyboard) {
+                            return@postDelayed
+                        }
+                        TouchpadAccessibilityService.instance?.allowPhoneSoftKeyboard()
+                        rebindEditTextFocusAndShowIme(activity, editText, forceRestartInput = true)
+                    },
+                    65L,
+                )
             }
-            val imm = editText.context.getSystemService(Context.INPUT_METHOD_SERVICE) as InputMethodManager
-            imm.showSoftInput(editText, 0)
         },
         25L,
     )
@@ -161,6 +204,7 @@ fun PhoneKeyboardRelayBar(
     session: ExternalTextSession,
     oledSaverMode: Boolean,
     onDismissKeyboard: () -> Unit,
+    onRegisterShowKeyboard: ((() -> Unit)?) -> Unit = {},
 ) {
     val context = LocalContext.current
     val activity = remember(context) { context.findActivity() }
@@ -210,6 +254,27 @@ fun PhoneKeyboardRelayBar(
                 hidePhoneSoftKeyboard(activity, view)
                 latestOnDismiss()
             }
+        }
+    }
+
+    DisposableEffect(editTextRef, activity) {
+        val view = editTextRef
+        if (view != null) {
+            onRegisterShowKeyboard {
+                if (view.isAttachedToWindow) {
+                    view.isClosingKeyboard = false
+                    if (view.hasWindowFocus()) {
+                        showImeOnFocusedEditText(activity, view, forceRestartInput = true)
+                    } else {
+                        requestPhoneSoftKeyboard(activity, view)
+                    }
+                }
+            }
+        } else {
+            onRegisterShowKeyboard(null)
+        }
+        onDispose {
+            onRegisterShowKeyboard(null)
         }
     }
 

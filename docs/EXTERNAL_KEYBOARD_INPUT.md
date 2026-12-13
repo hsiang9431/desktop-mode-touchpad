@@ -44,3 +44,13 @@ This document explains how `AndroidDesktopTouchpad` delivers native phone Gboard
 ### 4. Dismissing via Gboard's Downward Arrow
 - `PhoneKeyboardRelayBar` observes `WindowInsets.isImeVisible` alongside `RelayEditText.hasWindowFocus()`, `lostWindowFocusWhileImeOpen`, and `isExternalFocusTransitionActive()`.
 - Once Gboard has become visible in the session, if `WindowInsets.isImeVisible` transitions to `false` while `MainActivity` still holds window focus (distinguishing manual Gboard close from temporary external-commit focus shifts), the session automatically dismisses `PhoneKeyboardRelayBar` and re-engages `SHOW_MODE_HIDDEN` for the external display.
+
+### 5. Fixed Keyboard-Height Slot & One-Tap Reopen Workaround
+Because Android Desktop Mode can prevent Gboard from reopening purely in software after an external `InputConnection` focus shift, `TouchpadScreen` (`MainActivity.kt`) and `PhoneKeyboardRelayBar` implement a two-part UI workaround:
+- **Fixed Keyboard-Height Layout Offset**:
+  - Instead of applying dynamic `WindowInsets.ime` padding via `safeDrawingPadding()`, `TouchpadScreen` reserves a constant bottom slot of `maxOf(reservedImeBottomPx, liveImeBottomPx, navBottomPx)` for the entire duration of an active keyboard session (`isKeyboardRelayVisible == true`).
+  - Once Gboard opens, its settled pixel height (`WindowInsets.ime.getBottom`) is recorded and persisted in `SharedPreferences` (`ime_bottom_px` in `GestureController`), and reused across default (`0°`) and rotated (`90°` / `180°` / `270°`) touchpad modes (since non-zero touchpad rotations lock the window to portrait and still use portrait Gboard).
+  - As a result, `DeXTouchpadSurface`, `PhoneKeyboardRelayBar`, and `TrackpadButtonBar` do not move when Gboard shows or disappears, preventing UI elements from jumping under the user's fingers during repeated **⌫**, **Clear**, or **Insert** taps.
+- **"Tap to show Gboard" Empty-Slot Hint & One-Tap Reopen**:
+  - Whenever Gboard is not covering the reserved bottom slot (`liveImeBottomPx <= navBottomPx + 24.dp`), the empty keyboard slot renders a clickable OLED-themed card labeled **"Tap to show Gboard"** (`R.string.keyboard_slot_tap_hint`).
+  - Tapping the card invokes the callback registered by `PhoneKeyboardRelayBar` (`onRegisterShowKeyboard`) to rebind `RelayEditText` focus, restart IME input if needed, and show Gboard immediately.
