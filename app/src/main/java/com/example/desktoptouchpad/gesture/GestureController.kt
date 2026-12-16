@@ -42,6 +42,30 @@ class GestureController {
             prefs?.edit { putInt(KEY_TOUCHPAD_ROTATION_DEGREES, normalized) }
         }
 
+    var autoHideCursorEnabled: Boolean = DEFAULT_AUTO_HIDE_CURSOR
+        set(value) {
+            field = value
+            prefs?.edit { putBoolean(KEY_AUTO_HIDE_CURSOR, value) }
+            TouchpadAccessibilityService.instance?.updateCursorAutoHideConfig(
+                enabled = field,
+                delaySeconds = autoHideCursorDelaySeconds,
+            )
+        }
+
+    var autoHideCursorDelaySeconds: Int = DEFAULT_AUTO_HIDE_CURSOR_DELAY_SECONDS
+        set(value) {
+            val clamped = value.coerceIn(
+                MIN_AUTO_HIDE_CURSOR_DELAY_SECONDS,
+                MAX_AUTO_HIDE_CURSOR_DELAY_SECONDS,
+            )
+            field = clamped
+            prefs?.edit { putInt(KEY_AUTO_HIDE_CURSOR_DELAY_SECONDS, clamped) }
+            TouchpadAccessibilityService.instance?.updateCursorAutoHideConfig(
+                enabled = autoHideCursorEnabled,
+                delaySeconds = field,
+            )
+        }
+
     fun rotateTouchpadClockwise(): Int {
         val next = normalizeRotationDegrees(touchpadRotationDegrees + 90)
         touchpadRotationDegrees = next
@@ -66,6 +90,11 @@ class GestureController {
         } else {
             DEFAULT_TOUCHPAD_ROTATION_DEGREES
         }
+        autoHideCursorDelaySeconds = sp.getInt(
+            KEY_AUTO_HIDE_CURSOR_DELAY_SECONDS,
+            DEFAULT_AUTO_HIDE_CURSOR_DELAY_SECONDS,
+        ).coerceIn(MIN_AUTO_HIDE_CURSOR_DELAY_SECONDS, MAX_AUTO_HIDE_CURSOR_DELAY_SECONDS)
+        autoHideCursorEnabled = sp.getBoolean(KEY_AUTO_HIDE_CURSOR, DEFAULT_AUTO_HIDE_CURSOR)
     }
 
     fun onMove(dx: Float, dy: Float, dtMillis: Long = 16L) {
@@ -203,7 +232,7 @@ class GestureController {
     }
 
     companion object {
-        private const val PREFS_NAME = "touchpad_prefs"
+        internal const val PREFS_NAME = "touchpad_prefs"
         private const val KEY_SENSITIVITY = "sensitivity"
         private const val KEY_TAP_HOLD_DELAY_MS = "tap_hold_delay_ms"
         private const val KEY_NATURAL_SCROLLING = "natural_scrolling"
@@ -211,6 +240,8 @@ class GestureController {
         private const val KEY_TOUCHPAD_ROTATION_DEGREES = "touchpad_rotation_degrees"
         private const val KEY_LEGACY_TOUCHPAD_LANDSCAPE = "touchpad_landscape"
         private const val KEY_IME_BOTTOM_PX = "ime_bottom_px"
+        internal const val KEY_AUTO_HIDE_CURSOR = "auto_hide_cursor"
+        internal const val KEY_AUTO_HIDE_CURSOR_DELAY_SECONDS = "auto_hide_cursor_delay_seconds"
         private const val PINCH_ZOOM_EXPONENT = 1.25f
 
         const val DEFAULT_SENSITIVITY = 1.6f
@@ -220,6 +251,10 @@ class GestureController {
         const val DEFAULT_NATURAL_SCROLLING = true
         const val DEFAULT_THREE_FINGER_GESTURES = true
         const val DEFAULT_TOUCHPAD_ROTATION_DEGREES = 0
+        const val DEFAULT_AUTO_HIDE_CURSOR = false
+        const val DEFAULT_AUTO_HIDE_CURSOR_DELAY_SECONDS = 5
+        const val MIN_AUTO_HIDE_CURSOR_DELAY_SECONDS = 1
+        const val MAX_AUTO_HIDE_CURSOR_DELAY_SECONDS = 15
 
         fun normalizeRotationDegrees(degrees: Int): Int {
             val mod = ((degrees % 360) + 360) % 360

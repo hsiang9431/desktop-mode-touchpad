@@ -40,12 +40,15 @@ import androidx.compose.foundation.layout.displayCutout
 import androidx.compose.foundation.layout.fillMaxSize
 import androidx.compose.foundation.layout.fillMaxWidth
 import androidx.compose.foundation.layout.height
+import androidx.compose.foundation.layout.heightIn
 import androidx.compose.foundation.layout.ime
 import androidx.compose.foundation.layout.padding
 import androidx.compose.foundation.layout.size
 import androidx.compose.foundation.layout.systemBars
 import androidx.compose.foundation.layout.union
+import androidx.compose.foundation.rememberScrollState
 import androidx.compose.foundation.shape.RoundedCornerShape
+import androidx.compose.foundation.verticalScroll
 import androidx.compose.material3.Button
 import androidx.compose.material3.ButtonDefaults
 import androidx.compose.material3.Card
@@ -237,12 +240,14 @@ class MainActivity : ComponentActivity() {
             MotionEvent.ACTION_MOVE,
             -> {
                 isTouchDown = true
+                TouchpadAccessibilityService.instance?.setTouchActive(true)
                 onActiveInputDetected()
             }
             MotionEvent.ACTION_UP,
             MotionEvent.ACTION_CANCEL,
             -> {
                 isTouchDown = false
+                TouchpadAccessibilityService.instance?.setTouchActive(false)
                 scheduleClearInputActivityIfNeeded()
             }
         }
@@ -256,6 +261,7 @@ class MainActivity : ComponentActivity() {
             MotionEvent.ACTION_BUTTON_RELEASE,
             MotionEvent.ACTION_HOVER_MOVE,
             -> {
+                TouchpadAccessibilityService.instance?.notifyCursorUserActivity()
                 onActiveInputDetected()
                 if (!isTouchDown) {
                     scheduleClearInputActivityIfNeeded()
@@ -345,6 +351,7 @@ class MainActivity : ComponentActivity() {
 
     private fun clearInputActivityState() {
         isTouchDown = false
+        TouchpadAccessibilityService.instance?.setTouchActive(false)
         isInputActivityActive = false
         mainHandler.removeCallbacks(clearInputActivityRunnable)
     }
@@ -416,6 +423,12 @@ fun TouchpadScreen(
     var naturalScrolling by remember { mutableStateOf(gestureController.naturalScrolling) }
     var threeFingerGesturesEnabled by remember {
         mutableStateOf(gestureController.threeFingerGesturesEnabled)
+    }
+    var autoHideCursorEnabled by remember {
+        mutableStateOf(gestureController.autoHideCursorEnabled)
+    }
+    var autoHideCursorDelaySeconds by remember {
+        mutableIntStateOf(gestureController.autoHideCursorDelaySeconds)
     }
     var touchpadRotationDegrees by remember {
         mutableIntStateOf(gestureController.touchpadRotationDegrees)
@@ -516,6 +529,7 @@ fun TouchpadScreen(
                     )
             ) {
                 val compactKeyboardHeight = isKeyboardRelayVisible && maxHeight < 270.dp
+                val optionsPanelMaxHeight = (maxHeight * 0.6f).coerceAtLeast(140.dp)
 
                 Column(
                     modifier = Modifier.fillMaxSize(),
@@ -540,10 +554,13 @@ fun TouchpadScreen(
                         if (showOptions && !isKeyboardRelayVisible) {
                             Spacer(modifier = Modifier.height(8.dp))
                             TouchpadOptionsPanel(
+                                modifier = Modifier.heightIn(max = optionsPanelMaxHeight),
                                 sensitivity = sensitivity,
                                 tapHoldDelayMs = tapHoldDelayMs,
                                 naturalScrolling = naturalScrolling,
                                 threeFingerGesturesEnabled = threeFingerGesturesEnabled,
+                                autoHideCursorEnabled = autoHideCursorEnabled,
+                                autoHideCursorDelaySeconds = autoHideCursorDelaySeconds,
                                 onSensitivityChange = { value ->
                                     sensitivity = value
                                     gestureController.sensitivity = value
@@ -559,6 +576,14 @@ fun TouchpadScreen(
                                 onThreeFingerGesturesChange = { enabled ->
                                     threeFingerGesturesEnabled = enabled
                                     gestureController.threeFingerGesturesEnabled = enabled
+                                },
+                                onAutoHideCursorEnabledChange = { enabled ->
+                                    autoHideCursorEnabled = enabled
+                                    gestureController.autoHideCursorEnabled = enabled
+                                },
+                                onAutoHideCursorDelayChange = { seconds ->
+                                    autoHideCursorDelaySeconds = seconds
+                                    gestureController.autoHideCursorDelaySeconds = seconds
                                 }
                             )
                         }
@@ -845,21 +870,30 @@ private fun SmallIconControlChip(
 
 @Composable
 private fun TouchpadOptionsPanel(
+    modifier: Modifier = Modifier,
     sensitivity: Float,
     tapHoldDelayMs: Long,
     naturalScrolling: Boolean,
     threeFingerGesturesEnabled: Boolean,
+    autoHideCursorEnabled: Boolean,
+    autoHideCursorDelaySeconds: Int,
     onSensitivityChange: (Float) -> Unit,
     onTapHoldDelayChange: (Long) -> Unit,
     onNaturalScrollingChange: (Boolean) -> Unit,
-    onThreeFingerGesturesChange: (Boolean) -> Unit
+    onThreeFingerGesturesChange: (Boolean) -> Unit,
+    onAutoHideCursorEnabledChange: (Boolean) -> Unit,
+    onAutoHideCursorDelayChange: (Int) -> Unit
 ) {
     Card(
-        modifier = Modifier.fillMaxWidth(),
+        modifier = modifier.fillMaxWidth(),
         colors = CardDefaults.cardColors(containerColor = Color(0xFF09090E)),
         border = BorderStroke(1.dp, Color(0xFF1E1E2E))
     ) {
-        Column(modifier = Modifier.padding(horizontal = 14.dp, vertical = 10.dp)) {
+        Column(
+            modifier = Modifier
+                .verticalScroll(rememberScrollState())
+                .padding(horizontal = 14.dp, vertical = 10.dp)
+        ) {
             Row(
                 modifier = Modifier.fillMaxWidth(),
                 horizontalArrangement = Arrangement.SpaceBetween,
@@ -954,6 +988,62 @@ private fun TouchpadOptionsPanel(
                 Switch(
                     checked = threeFingerGesturesEnabled,
                     onCheckedChange = onThreeFingerGesturesChange
+                )
+            }
+
+            Row(
+                modifier = Modifier.fillMaxWidth(),
+                horizontalArrangement = Arrangement.SpaceBetween,
+                verticalAlignment = Alignment.CenterVertically
+            ) {
+                Text(
+                    text = stringResource(R.string.label_auto_hide_cursor),
+                    color = Color(0xFF9399B2),
+                    fontSize = 13.sp
+                )
+                Switch(
+                    checked = autoHideCursorEnabled,
+                    onCheckedChange = onAutoHideCursorEnabledChange
+                )
+            }
+
+            if (autoHideCursorEnabled) {
+                Spacer(modifier = Modifier.height(2.dp))
+
+                Row(
+                    modifier = Modifier.fillMaxWidth(),
+                    horizontalArrangement = Arrangement.SpaceBetween,
+                    verticalAlignment = Alignment.CenterVertically
+                ) {
+                    Text(
+                        text = stringResource(R.string.label_auto_hide_delay),
+                        color = Color(0xFF9399B2),
+                        fontSize = 13.sp
+                    )
+                    Text(
+                        text = "$autoHideCursorDelaySeconds s",
+                        color = Color(0xFF89B4FA),
+                        fontSize = 13.sp,
+                        fontWeight = FontWeight.SemiBold
+                    )
+                }
+                val autoHideDelaySliderState = rememberSliderState(
+                    value = autoHideCursorDelaySeconds.toFloat(),
+                    steps = GestureController.MAX_AUTO_HIDE_CURSOR_DELAY_SECONDS -
+                        GestureController.MIN_AUTO_HIDE_CURSOR_DELAY_SECONDS - 1,
+                    trackRange = GestureController.MIN_AUTO_HIDE_CURSOR_DELAY_SECONDS.toFloat()..
+                        GestureController.MAX_AUTO_HIDE_CURSOR_DELAY_SECONDS.toFloat()
+                )
+                Slider(
+                    state = autoHideDelaySliderState,
+                    onValueChange = { rawValue ->
+                        autoHideDelaySliderState.value = rawValue
+                        val seconds = rawValue.roundToInt().coerceIn(
+                            GestureController.MIN_AUTO_HIDE_CURSOR_DELAY_SECONDS,
+                            GestureController.MAX_AUTO_HIDE_CURSOR_DELAY_SECONDS
+                        )
+                        onAutoHideCursorDelayChange(seconds)
+                    }
                 )
             }
         }

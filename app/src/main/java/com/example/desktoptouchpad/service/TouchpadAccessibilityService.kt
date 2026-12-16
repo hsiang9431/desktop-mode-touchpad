@@ -20,6 +20,7 @@ import android.view.accessibility.AccessibilityEvent
 import android.view.accessibility.AccessibilityNodeInfo
 import android.view.accessibility.AccessibilityWindowInfo
 import androidx.annotation.RequiresApi
+import com.example.desktoptouchpad.gesture.GestureController
 import com.example.desktoptouchpad.input.ExternalTextBridge
 import com.example.desktoptouchpad.input.ExternalTextSession
 import com.example.desktoptouchpad.overlay.CursorOverlayManager
@@ -131,6 +132,7 @@ class TouchpadAccessibilityService : AccessibilityService() {
             service = this,
             onAllExternalDisplaysLost = { handleExternalDisplayDisconnected() },
         )
+        loadPersistedCursorAutoHideConfig()
         overlayManager.start()
         instance = this
         _isConnected.value = true
@@ -316,6 +318,44 @@ class TouchpadAccessibilityService : AccessibilityService() {
         return externalTextBridge.isExternalFocusTransitionActive()
     }
 
+    private fun loadPersistedCursorAutoHideConfig() {
+        val prefs = getSharedPreferences(GestureController.PREFS_NAME, MODE_PRIVATE)
+        val autoHideEnabled = prefs.getBoolean(
+            GestureController.KEY_AUTO_HIDE_CURSOR,
+            GestureController.DEFAULT_AUTO_HIDE_CURSOR,
+        )
+        val autoHideDelaySeconds = prefs.getInt(
+            GestureController.KEY_AUTO_HIDE_CURSOR_DELAY_SECONDS,
+            GestureController.DEFAULT_AUTO_HIDE_CURSOR_DELAY_SECONDS,
+        )
+        updateCursorAutoHideConfig(
+            enabled = autoHideEnabled,
+            delaySeconds = autoHideDelaySeconds,
+        )
+    }
+
+    fun updateCursorAutoHideConfig(enabled: Boolean, delaySeconds: Int) {
+        if (!::overlayManager.isInitialized) return
+        val clampedSeconds = delaySeconds.coerceIn(
+            GestureController.MIN_AUTO_HIDE_CURSOR_DELAY_SECONDS,
+            GestureController.MAX_AUTO_HIDE_CURSOR_DELAY_SECONDS,
+        )
+        overlayManager.setAutoHideConfig(
+            enabled = enabled,
+            delayMs = clampedSeconds * 1_000L,
+        )
+    }
+
+    fun setTouchActive(active: Boolean) {
+        if (!::overlayManager.isInitialized) return
+        overlayManager.setTouchActive(active)
+    }
+
+    fun notifyCursorUserActivity() {
+        if (!::overlayManager.isInitialized) return
+        overlayManager.notifyUserActivity()
+    }
+
     fun moveCursor(deltaX: Float, deltaY: Float) {
         if (!::overlayManager.isInitialized) return
         cursorPositionVersion++
@@ -358,6 +398,7 @@ class TouchpadAccessibilityService : AccessibilityService() {
         val displayId = activeTargetDisplayId() ?: return false
         if (isAnotherGestureRequested()) return false
         clearFinishedAuxiliaryGestures()
+        overlayManager.notifyUserActivity()
 
         val gen = ++tapAutoOpenGeneration
         val (clampedX, clampedY) = clampToDisplay(x, y)

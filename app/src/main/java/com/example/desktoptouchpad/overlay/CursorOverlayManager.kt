@@ -12,6 +12,7 @@ import android.util.DisplayMetrics
 import android.view.Display
 import android.view.Gravity
 import android.view.PointerIcon
+import android.view.View
 import android.view.ViewConfiguration
 import android.view.WindowManager
 import android.widget.ImageView
@@ -138,10 +139,19 @@ class CursorOverlayManager(
     private var isDraggingActive = false
     private var isScrollingActive = false
     private var isContextClickActive = false
+    private var autoHideEnabled = false
+    private var autoHideDelayMs = DEFAULT_AUTO_HIDE_DELAY_MS
+    private var isUserTouching = false
+    private var isCursorHidden = false
 
     private val clearContextVisualRunnable = Runnable {
         isContextClickActive = false
         refreshEffectiveCursorStyle()
+        updateAutoHideSchedule()
+    }
+
+    private val autoHideRunnable = Runnable {
+        hideCursorForIdle()
     }
 
     var activeDisplayId: Int = Display.INVALID_DISPLAY
@@ -238,6 +248,8 @@ class CursorOverlayManager(
         isDraggingActive = false
         isScrollingActive = false
         isContextClickActive = false
+        isCursorHidden = false
+        mainHandler.removeCallbacks(autoHideRunnable)
         updateHotspotOffsetsForStyle(appliedStyle)
 
         val imageView = ImageView(overlayContext).apply {
@@ -258,6 +270,7 @@ class CursorOverlayManager(
                 width = displayWidth,
                 height = displayHeight
             )
+            updateAutoHideSchedule()
         }
     }
 
@@ -377,6 +390,43 @@ class CursorOverlayManager(
         }
     }
 
+    fun setAutoHideConfig(enabled: Boolean, delayMs: Long) {
+        val clampedDelayMs = delayMs.coerceIn(MIN_AUTO_HIDE_DELAY_MS, MAX_AUTO_HIDE_DELAY_MS)
+        autoHideEnabled = enabled
+        autoHideDelayMs = clampedDelayMs
+
+        if (!autoHideEnabled) {
+            mainHandler.removeCallbacks(autoHideRunnable)
+            showCursor()
+            return
+        }
+
+        updateAutoHideSchedule()
+    }
+
+    fun setTouchActive(active: Boolean) {
+        if (isUserTouching == active) {
+            if (active) {
+                mainHandler.removeCallbacks(autoHideRunnable)
+                showCursor()
+            }
+            return
+        }
+        isUserTouching = active
+        if (active) {
+            mainHandler.removeCallbacks(autoHideRunnable)
+            showCursor()
+        } else {
+            updateAutoHideSchedule()
+        }
+    }
+
+    fun notifyUserActivity() {
+        if (activeDisplayId == Display.INVALID_DISPLAY) return
+        showCursor()
+        updateAutoHideSchedule()
+    }
+
     fun updateCursorPosition(deltaX: Float, deltaY: Float) {
         if (activeDisplayId == Display.INVALID_DISPLAY) return
         val maxX = (displayWidth - 1).coerceAtLeast(1).toFloat()
@@ -384,6 +434,7 @@ class CursorOverlayManager(
         cursorX = (cursorX + deltaX).coerceIn(0f, maxX)
         cursorY = (cursorY + deltaY).coerceIn(0f, maxY)
         applyCursorLayout()
+        notifyUserActivity()
     }
 
     fun centerCursor() {
@@ -391,6 +442,7 @@ class CursorOverlayManager(
         cursorX = displayWidth / 2f
         cursorY = displayHeight / 2f
         applyCursorLayout()
+        notifyUserActivity()
     }
 
     fun setHoverCursorStyle(style: CursorStyle) {
@@ -407,13 +459,21 @@ class CursorOverlayManager(
         } else {
             null
         }
+        if (isDragging) {
+            showCursor()
+        }
         refreshEffectiveCursorStyle()
+        updateAutoHideSchedule()
     }
 
     fun setScrollingVisual(isScrolling: Boolean) {
         if (isScrollingActive == isScrolling) return
         isScrollingActive = isScrolling
+        if (isScrolling) {
+            showCursor()
+        }
         refreshEffectiveCursorStyle()
+        updateAutoHideSchedule()
     }
 
     fun setPinchZoomVisual(zoomStyle: CursorStyle?) {
@@ -422,16 +482,80 @@ class CursorOverlayManager(
         }
         if (pinchZoomStyle == normalized) return
         pinchZoomStyle = normalized
+        if (normalized != null) {
+            showCursor()
+        }
         refreshEffectiveCursorStyle()
+        updateAutoHideSchedule()
     }
 
     fun notifyContextClickVisual() {
         mainHandler.removeCallbacks(clearContextVisualRunnable)
+        mainHandler.removeCallbacks(autoHideRunnable)
+        showCursor()
         if (!isContextClickActive) {
             isContextClickActive = true
             refreshEffectiveCursorStyle()
         }
         mainHandler.postDelayed(clearContextVisualRunnable, 320L)
+    }
+
+    private fun isInteractionOngoing(): Boolean {
+        return isUserTouching ||
+            isDraggingActive ||
+            isScrollingActive ||
+            pinchZoomStyle != null ||
+            isContextClickActive
+    }
+
+    private fun updateAutoHideSchedule() {
+        mainHandler.removeCallbacks(autoHideRunnable)
+        if (!autoHideEnabled || activeDisplayId == Display.INVALID_DISPLAY || cursorView == null) {
+            return
+        }
+        if (isInteractionOngoing() || isCursorHidden) {
+            return
+        }
+        mainHandler.postDelayed(autoHideRunnable, autoHideDelayMs)
+    }
+
+    private fun hideCursorForIdle() {
+        if (!autoHideEnabled ||
+            isInteractionOngoing() ||
+            activeDisplayId == Display.INVALID_DISPLAY
+        ) {
+            return
+        }
+        val view = cursorView ?: return
+        if (isCursorHidden) return
+        isCursorHidden = true
+        (view.drawable as? Animatable)?.stop()
+        view.animate().cancel()
+        view.animate()
+            .alpha(0f)
+            .setDuration(CURSOR_FADE_OUT_DURATION_MS)
+            .withEndAction {
+                if (isCursorHidden && cursorView === view) {
+                    view.visibility = View.INVISIBLE
+                }
+            }
+            .start()
+    }
+
+    private fun showCursor() {
+        val view = cursorView ?: return
+        val wasHidden = isCursorHidden
+        isCursorHidden = false
+        view.animate().cancel()
+        if (view.visibility != View.VISIBLE) {
+            view.visibility = View.VISIBLE
+        }
+        if (view.alpha != 1f) {
+            view.alpha = 1f
+        }
+        if (wasHidden) {
+            (view.drawable as? Animatable)?.start()
+        }
     }
 
     private fun refreshEffectiveCursorStyle() {
@@ -449,7 +573,9 @@ class CursorOverlayManager(
         cursorView?.let { view ->
             (view.drawable as? Animatable)?.stop()
             view.setImageResource(desired.drawableRes)
-            (view.drawable as? Animatable)?.start()
+            if (!isCursorHidden) {
+                (view.drawable as? Animatable)?.start()
+            }
         }
         applyCursorLayout()
     }
@@ -478,7 +604,9 @@ class CursorOverlayManager(
 
     private fun detachOverlay() {
         mainHandler.removeCallbacks(clearContextVisualRunnable)
+        mainHandler.removeCallbacks(autoHideRunnable)
         cursorView?.let { view ->
+            view.animate().cancel()
             (view.drawable as? Animatable)?.stop()
             try {
                 windowManager?.removeView(view)
@@ -492,6 +620,7 @@ class CursorOverlayManager(
         isDraggingActive = false
         isScrollingActive = false
         isContextClickActive = false
+        isCursorHidden = false
         dragResizeStyle = null
         pinchZoomStyle = null
         hoverStyle = CursorStyle.ARROW
@@ -501,6 +630,11 @@ class CursorOverlayManager(
     }
 
     companion object {
+        private const val CURSOR_FADE_OUT_DURATION_MS = 180L
+        private const val MIN_AUTO_HIDE_DELAY_MS = 1_000L
+        private const val MAX_AUTO_HIDE_DELAY_MS = 15_000L
+        private const val DEFAULT_AUTO_HIDE_DELAY_MS = 5_000L
+
         private fun isExternalCandidateDisplay(display: Display): Boolean {
             if (display.displayId == Display.DEFAULT_DISPLAY) return false
             val flags = display.flags
