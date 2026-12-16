@@ -2,6 +2,9 @@ package com.example.desktoptouchpad.gesture
 
 import android.content.Context
 import android.content.SharedPreferences
+import android.media.AudioManager
+import android.os.SystemClock
+import android.view.KeyEvent
 import androidx.core.content.edit
 import com.example.desktoptouchpad.service.TouchpadAccessibilityService
 import kotlin.math.hypot
@@ -9,6 +12,7 @@ import kotlin.math.pow
 
 class GestureController {
 
+    private var appContext: Context? = null
     private var prefs: SharedPreferences? = null
 
     var sensitivity: Float = DEFAULT_SENSITIVITY
@@ -33,6 +37,12 @@ class GestureController {
         set(value) {
             field = value
             prefs?.edit { putBoolean(KEY_THREE_FINGER_GESTURES, value) }
+        }
+
+    var mediaControlEnabled: Boolean = DEFAULT_MEDIA_CONTROL_ENABLED
+        set(value) {
+            field = value
+            prefs?.edit { putBoolean(KEY_MEDIA_CONTROL_ENABLED, value) }
         }
 
     var touchpadRotationDegrees: Int = DEFAULT_TOUCHPAD_ROTATION_DEGREES
@@ -73,7 +83,9 @@ class GestureController {
     }
 
     fun attachContext(context: Context) {
-        val sp = context.applicationContext.getSharedPreferences(PREFS_NAME, Context.MODE_PRIVATE)
+        val applicationContext = context.applicationContext
+        appContext = applicationContext
+        val sp = applicationContext.getSharedPreferences(PREFS_NAME, Context.MODE_PRIVATE)
         prefs = sp
         sensitivity = sp.getFloat(KEY_SENSITIVITY, DEFAULT_SENSITIVITY)
         tapHoldDelayMs = sp.getLong(KEY_TAP_HOLD_DELAY_MS, DEFAULT_TAP_HOLD_DELAY_MS)
@@ -81,6 +93,8 @@ class GestureController {
         naturalScrolling = sp.getBoolean(KEY_NATURAL_SCROLLING, DEFAULT_NATURAL_SCROLLING)
         threeFingerGesturesEnabled =
             sp.getBoolean(KEY_THREE_FINGER_GESTURES, DEFAULT_THREE_FINGER_GESTURES)
+        mediaControlEnabled =
+            sp.getBoolean(KEY_MEDIA_CONTROL_ENABLED, DEFAULT_MEDIA_CONTROL_ENABLED)
         touchpadRotationDegrees = if (sp.contains(KEY_TOUCHPAD_ROTATION_DEGREES)) {
             normalizeRotationDegrees(
                 sp.getInt(KEY_TOUCHPAD_ROTATION_DEGREES, DEFAULT_TOUCHPAD_ROTATION_DEGREES),
@@ -213,6 +227,42 @@ class GestureController {
         TouchpadAccessibilityService.instance?.centerCursor()
     }
 
+    fun onMediaVolumeUp(): Boolean = adjustMusicVolume(AudioManager.ADJUST_RAISE)
+
+    fun onMediaVolumeDown(): Boolean = adjustMusicVolume(AudioManager.ADJUST_LOWER)
+
+    fun onMediaPrevious(): Boolean = dispatchMediaKey(KeyEvent.KEYCODE_MEDIA_PREVIOUS)
+
+    fun onMediaNext(): Boolean = dispatchMediaKey(KeyEvent.KEYCODE_MEDIA_NEXT)
+
+    fun onMediaPlayPause(): Boolean = dispatchMediaKey(KeyEvent.KEYCODE_MEDIA_PLAY_PAUSE)
+
+    private fun adjustMusicVolume(direction: Int): Boolean {
+        val audioManager = appContext?.getSystemService(AudioManager::class.java) ?: return false
+        return runCatching {
+            audioManager.adjustStreamVolume(
+                AudioManager.STREAM_MUSIC,
+                direction,
+                AudioManager.FLAG_SHOW_UI,
+            )
+            true
+        }.getOrDefault(defaultValue = false)
+    }
+
+    private fun dispatchMediaKey(keyCode: Int): Boolean {
+        val audioManager = appContext?.getSystemService(AudioManager::class.java) ?: return false
+        return runCatching {
+            val now = SystemClock.uptimeMillis()
+            audioManager.dispatchMediaKeyEvent(
+                KeyEvent(now, now, KeyEvent.ACTION_DOWN, keyCode, 0),
+            )
+            audioManager.dispatchMediaKeyEvent(
+                KeyEvent(now, now, KeyEvent.ACTION_UP, keyCode, 0),
+            )
+            true
+        }.getOrDefault(defaultValue = false)
+    }
+
     fun onRequestKeyboard(): Boolean {
         return TouchpadAccessibilityService.instance?.requestManualKeyboard() ?: false
     }
@@ -237,6 +287,7 @@ class GestureController {
         private const val KEY_TAP_HOLD_DELAY_MS = "tap_hold_delay_ms"
         private const val KEY_NATURAL_SCROLLING = "natural_scrolling"
         private const val KEY_THREE_FINGER_GESTURES = "three_finger_gestures"
+        private const val KEY_MEDIA_CONTROL_ENABLED = "media_control_enabled"
         private const val KEY_TOUCHPAD_ROTATION_DEGREES = "touchpad_rotation_degrees"
         private const val KEY_LEGACY_TOUCHPAD_LANDSCAPE = "touchpad_landscape"
         private const val KEY_IME_BOTTOM_PX = "ime_bottom_px"
@@ -250,6 +301,7 @@ class GestureController {
         const val MAX_TAP_HOLD_DELAY_MS = 600L
         const val DEFAULT_NATURAL_SCROLLING = true
         const val DEFAULT_THREE_FINGER_GESTURES = true
+        const val DEFAULT_MEDIA_CONTROL_ENABLED = false
         const val DEFAULT_TOUCHPAD_ROTATION_DEGREES = 0
         const val DEFAULT_AUTO_HIDE_CURSOR = false
         const val DEFAULT_AUTO_HIDE_CURSOR_DELAY_SECONDS = 5

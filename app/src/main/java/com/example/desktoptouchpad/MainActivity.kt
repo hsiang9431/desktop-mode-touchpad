@@ -23,6 +23,7 @@ import androidx.activity.compose.setContent
 import androidx.activity.enableEdgeToEdge
 import androidx.compose.animation.core.animateFloatAsState
 import androidx.compose.foundation.BorderStroke
+import androidx.compose.foundation.Canvas
 import androidx.compose.foundation.background
 import androidx.compose.foundation.border
 import androidx.compose.foundation.clickable
@@ -42,6 +43,7 @@ import androidx.compose.foundation.layout.fillMaxWidth
 import androidx.compose.foundation.layout.height
 import androidx.compose.foundation.layout.heightIn
 import androidx.compose.foundation.layout.ime
+import androidx.compose.foundation.layout.offset
 import androidx.compose.foundation.layout.padding
 import androidx.compose.foundation.layout.size
 import androidx.compose.foundation.layout.systemBars
@@ -79,7 +81,10 @@ import androidx.compose.ui.Alignment
 import androidx.compose.ui.Modifier
 import androidx.compose.ui.draw.clip
 import androidx.compose.ui.geometry.Offset
+import androidx.compose.ui.geometry.Rect
 import androidx.compose.ui.graphics.Color
+import androidx.compose.ui.graphics.Path
+import androidx.compose.ui.graphics.drawscope.Stroke
 import androidx.compose.ui.graphics.graphicsLayer
 import androidx.compose.ui.hapticfeedback.HapticFeedbackType
 import androidx.compose.ui.input.pointer.PointerEventPass
@@ -424,6 +429,12 @@ fun TouchpadScreen(
     var threeFingerGesturesEnabled by remember {
         mutableStateOf(gestureController.threeFingerGesturesEnabled)
     }
+    var mediaControlEnabled by remember {
+        mutableStateOf(gestureController.mediaControlEnabled)
+    }
+    var isMediaControlActive by remember {
+        mutableStateOf(false)
+    }
     var autoHideCursorEnabled by remember {
         mutableStateOf(gestureController.autoHideCursorEnabled)
     }
@@ -540,10 +551,13 @@ fun TouchpadScreen(
                             isServiceActive = isServiceActive,
                             externalDisplay = externalDisplay,
                             showOptions = showOptions,
+                            mediaControlEnabled = mediaControlEnabled,
+                            isMediaControlActive = isMediaControlActive,
                             touchpadRotationDegrees = touchpadRotationDegrees,
                             rotateIconTargetDegrees = rotateIconTargetDegrees,
                             onEnableServiceClick = { showDisclosure = true },
                             onCenterCursor = { gestureController.onCenterCursor() },
+                            onToggleMediaControl = { isMediaControlActive = !isMediaControlActive },
                             onToggleOptions = { showOptions = !showOptions },
                             onRotateTouchpad = {
                                 touchpadRotationDegrees = gestureController.rotateTouchpadClockwise()
@@ -559,6 +573,7 @@ fun TouchpadScreen(
                                 tapHoldDelayMs = tapHoldDelayMs,
                                 naturalScrolling = naturalScrolling,
                                 threeFingerGesturesEnabled = threeFingerGesturesEnabled,
+                                mediaControlEnabled = mediaControlEnabled,
                                 autoHideCursorEnabled = autoHideCursorEnabled,
                                 autoHideCursorDelaySeconds = autoHideCursorDelaySeconds,
                                 onSensitivityChange = { value ->
@@ -576,6 +591,13 @@ fun TouchpadScreen(
                                 onThreeFingerGesturesChange = { enabled ->
                                     threeFingerGesturesEnabled = enabled
                                     gestureController.threeFingerGesturesEnabled = enabled
+                                },
+                                onMediaControlEnabledChange = { enabled ->
+                                    mediaControlEnabled = enabled
+                                    gestureController.mediaControlEnabled = enabled
+                                    if (!enabled) {
+                                        isMediaControlActive = false
+                                    }
                                 },
                                 onAutoHideCursorEnabledChange = { enabled ->
                                     autoHideCursorEnabled = enabled
@@ -599,6 +621,7 @@ fun TouchpadScreen(
                         isDesktopReady = isDesktopReady,
                         isDragging = isDragging,
                         threeFingerGesturesEnabled = threeFingerGesturesEnabled,
+                        isMediaControlActive = mediaControlEnabled && isMediaControlActive,
                         touchpadRotationDegrees = touchpadRotationDegrees,
                         compactHint = isKeyboardRelayVisible
                     )
@@ -702,10 +725,13 @@ private fun StatusHeaderCard(
     isServiceActive: Boolean,
     externalDisplay: ExternalDisplayInfo?,
     showOptions: Boolean,
+    mediaControlEnabled: Boolean,
+    isMediaControlActive: Boolean,
     touchpadRotationDegrees: Int,
     rotateIconTargetDegrees: Float,
     onEnableServiceClick: () -> Unit,
     onCenterCursor: () -> Unit,
+    onToggleMediaControl: () -> Unit,
     onToggleOptions: () -> Unit,
     onRotateTouchpad: () -> Unit
 ) {
@@ -756,12 +782,21 @@ private fun StatusHeaderCard(
                 }
 
                 Row(horizontalArrangement = Arrangement.spacedBy(6.dp)) {
-                    SmallControlChip(
-                        label = stringResource(R.string.btn_center_cursor),
-                        active = false,
-                        enabled = isDesktopReady,
-                        onClick = onCenterCursor
-                    )
+                    if (mediaControlEnabled) {
+                        SmallControlChip(
+                            label = stringResource(R.string.btn_media_control),
+                            active = isMediaControlActive,
+                            enabled = true,
+                            onClick = onToggleMediaControl
+                        )
+                    } else {
+                        SmallControlChip(
+                            label = stringResource(R.string.btn_center_cursor),
+                            active = false,
+                            enabled = isDesktopReady,
+                            onClick = onCenterCursor
+                        )
+                    }
                     SmallControlChip(
                         label = stringResource(R.string.btn_settings),
                         active = showOptions,
@@ -875,12 +910,14 @@ private fun TouchpadOptionsPanel(
     tapHoldDelayMs: Long,
     naturalScrolling: Boolean,
     threeFingerGesturesEnabled: Boolean,
+    mediaControlEnabled: Boolean,
     autoHideCursorEnabled: Boolean,
     autoHideCursorDelaySeconds: Int,
     onSensitivityChange: (Float) -> Unit,
     onTapHoldDelayChange: (Long) -> Unit,
     onNaturalScrollingChange: (Boolean) -> Unit,
     onThreeFingerGesturesChange: (Boolean) -> Unit,
+    onMediaControlEnabledChange: (Boolean) -> Unit,
     onAutoHideCursorEnabledChange: (Boolean) -> Unit,
     onAutoHideCursorDelayChange: (Int) -> Unit
 ) {
@@ -997,6 +1034,22 @@ private fun TouchpadOptionsPanel(
                 verticalAlignment = Alignment.CenterVertically
             ) {
                 Text(
+                    text = stringResource(R.string.label_media_control_mode),
+                    color = Color(0xFF9399B2),
+                    fontSize = 13.sp
+                )
+                Switch(
+                    checked = mediaControlEnabled,
+                    onCheckedChange = onMediaControlEnabledChange
+                )
+            }
+
+            Row(
+                modifier = Modifier.fillMaxWidth(),
+                horizontalArrangement = Arrangement.SpaceBetween,
+                verticalAlignment = Alignment.CenterVertically
+            ) {
+                Text(
                     text = stringResource(R.string.label_auto_hide_cursor),
                     color = Color(0xFF9399B2),
                     fontSize = 13.sp
@@ -1102,6 +1155,54 @@ private enum class TwoFingerGestureMode {
     PINCH,
 }
 
+private enum class MediaControlButton {
+    VOLUME_UP,
+    VOLUME_DOWN,
+    PREVIOUS,
+    NEXT,
+    PLAY_PAUSE,
+}
+
+private const val MEDIA_WHEEL_MAX_RADIUS_DP = 112f
+private const val MEDIA_WHEEL_MIN_MARGIN_DP = 16f
+private const val MEDIA_WHEEL_INNER_RADIUS_RATIO = 0.36f
+
+private fun computeMediaWheelOuterRadiusPx(
+    widthPx: Float,
+    heightPx: Float,
+    maxRadiusPx: Float,
+    minMarginPx: Float,
+): Float {
+    val minSide = minOf(widthPx, heightPx)
+    return ((minSide * 0.5f) - minMarginPx).coerceAtMost(maxRadiusPx).coerceAtLeast(0f)
+}
+
+private fun hitTestMediaButton(
+    touchPos: Offset,
+    widthPx: Float,
+    heightPx: Float,
+    outerRadiusPx: Float,
+    rotationDegrees: Int,
+): MediaControlButton? {
+    if (outerRadiusPx <= 0f) return null
+    val center = Offset(widthPx * 0.5f, heightPx * 0.5f)
+    val deltaFromCenter = touchPos - center
+    val dist = hypot(deltaFromCenter.x, deltaFromCenter.y)
+    if (dist > outerRadiusPx) return null
+
+    val innerRadiusPx = outerRadiusPx * MEDIA_WHEEL_INNER_RADIUS_RATIO
+    if (dist <= innerRadiusPx) {
+        return MediaControlButton.PLAY_PAUSE
+    }
+
+    val local = rotateTouchpadDelta(deltaFromCenter, rotationDegrees)
+    return if (abs(local.y) >= abs(local.x)) {
+        if (local.y < 0f) MediaControlButton.VOLUME_UP else MediaControlButton.VOLUME_DOWN
+    } else {
+        if (local.x < 0f) MediaControlButton.PREVIOUS else MediaControlButton.NEXT
+    }
+}
+
 @Composable
 private fun DeXTouchpadSurface(
     modifier: Modifier,
@@ -1109,12 +1210,22 @@ private fun DeXTouchpadSurface(
     isDesktopReady: Boolean,
     isDragging: Boolean,
     threeFingerGesturesEnabled: Boolean,
+    isMediaControlActive: Boolean,
     touchpadRotationDegrees: Int,
     compactHint: Boolean
 ) {
     val haptic = LocalHapticFeedback.current
     val view = LocalView.current
+    val density = LocalDensity.current
     val currentTouchpadRotationDegrees by rememberUpdatedState(touchpadRotationDegrees)
+    val currentIsMediaControlActive by rememberUpdatedState(isMediaControlActive)
+    var pressedMediaButton by remember { mutableStateOf<MediaControlButton?>(null) }
+
+    LaunchedEffect(isMediaControlActive) {
+        if (!isMediaControlActive) {
+            pressedMediaButton = null
+        }
+    }
 
     val borderColor = when {
         isDragging -> Color(0xFF89B4FA)
@@ -1122,7 +1233,7 @@ private fun DeXTouchpadSurface(
         else -> Color(0xFF313244)
     }
 
-    Box(
+    BoxWithConstraints(
         modifier = modifier
             .clip(RoundedCornerShape(22.dp))
             .background(Color.Black)
@@ -1134,6 +1245,8 @@ private fun DeXTouchpadSurface(
                 val minPinchFingerDistPx = 8.dp.toPx()
                 val threeFingerSwipeThresholdPx = 44.dp.toPx()
                 val multiFingerTapTimeoutMs = 230L
+                val maxMediaRadiusPx = MEDIA_WHEEL_MAX_RADIUS_DP.dp.toPx()
+                val minMediaMarginPx = MEDIA_WHEEL_MIN_MARGIN_DP.dp.toPx()
 
                 awaitEachGesture {
                     val firstDown = awaitFirstDown(requireUnconsumed = false)
@@ -1147,6 +1260,29 @@ private fun DeXTouchpadSurface(
                     val downPos = firstDown.position
                     val downTime = firstDown.uptimeMillis
                     val tapHoldDelayMs = gestureController.tapHoldDelayMs
+                    val downMediaButton = if (
+                        currentIsMediaControlActive &&
+                        initialPressed.size <= 1 &&
+                        !gestureController.isDragActive
+                    ) {
+                        val wheelRadiusPx = computeMediaWheelOuterRadiusPx(
+                            widthPx = size.width.toFloat(),
+                            heightPx = size.height.toFloat(),
+                            maxRadiusPx = maxMediaRadiusPx,
+                            minMarginPx = minMediaMarginPx,
+                        )
+                        hitTestMediaButton(
+                            touchPos = downPos,
+                            widthPx = size.width.toFloat(),
+                            heightPx = size.height.toFloat(),
+                            outerRadiusPx = wheelRadiusPx,
+                            rotationDegrees = currentTouchpadRotationDegrees,
+                        )
+                    } else {
+                        null
+                    }
+                    pressedMediaButton = downMediaButton
+
                     var lastEventTime = downTime
                     var maxPointerCount = initialPressed.size.coerceAtLeast(1)
                     var maxSingleFingerDisplacement = 0f
@@ -1181,6 +1317,7 @@ private fun DeXTouchpadSurface(
                     try {
                         while (true) {
                             val pendingHoldThresholdMs: Long? = when {
+                                downMediaButton != null -> null
                                 isTapDragActive ||
                                     dragStartFailed ||
                                     gestureController.isDragActive ||
@@ -1311,6 +1448,9 @@ private fun DeXTouchpadSurface(
                             if (pointerCount > maxPointerCount) {
                                 maxPointerCount = pointerCount
                                 previousCentroid = null
+                                if (pressedMediaButton != null) {
+                                    pressedMediaButton = null
+                                }
                             }
 
                             if (pointerCount == 1 && maxPointerCount == 1) {
@@ -1330,7 +1470,8 @@ private fun DeXTouchpadSurface(
 
                                 val heldDuration = eventTime - downTime
 
-                                if (!gestureController.isDragActive &&
+                                if (downMediaButton == null &&
+                                    !gestureController.isDragActive &&
                                     !dragStartFailed &&
                                     !isMovingCursor &&
                                     maxSingleFingerDisplacement <= tapSlopPx &&
@@ -1351,11 +1492,17 @@ private fun DeXTouchpadSurface(
                                     gestureController.isDragActive
                                 ) {
                                     isMovingCursor = true
+                                    if (pressedMediaButton != null) {
+                                        pressedMediaButton = null
+                                    }
                                     if (stepDist > 0f) {
                                         gestureController.onMove(delta.x, delta.y, dtMs)
                                     }
                                 }
                             } else if (pointerCount >= 2 && !gestureController.isDragActive) {
+                                if (pressedMediaButton != null) {
+                                    pressedMediaButton = null
+                                }
                                 var sumX = 0f
                                 var sumY = 0f
                                 for (change in activeChanges) {
@@ -1462,6 +1609,7 @@ private fun DeXTouchpadSurface(
                             event.changes.forEach { it.consume() }
                         }
                     } finally {
+                        pressedMediaButton = null
                         if (isTapDragActive) {
                             gestureController.onDragEnd(GestureController.DragOwner.TOUCHPAD)
                         }
@@ -1483,11 +1631,23 @@ private fun DeXTouchpadSurface(
                         when (maxPointerCount) {
                             1 -> if (!isMovingCursor &&
                                 !dragStartFailed &&
-                                maxSingleFingerDisplacement <= tapSlopPx &&
-                                gestureDuration < tapHoldDelayMs
+                                maxSingleFingerDisplacement <= tapSlopPx
                             ) {
-                                if (gestureController.onTap()) {
-                                    view.performHapticFeedback(android.view.HapticFeedbackConstants.CLOCK_TICK)
+                                if (downMediaButton != null && currentIsMediaControlActive) {
+                                    val handled = when (downMediaButton) {
+                                        MediaControlButton.VOLUME_UP -> gestureController.onMediaVolumeUp()
+                                        MediaControlButton.VOLUME_DOWN -> gestureController.onMediaVolumeDown()
+                                        MediaControlButton.PREVIOUS -> gestureController.onMediaPrevious()
+                                        MediaControlButton.NEXT -> gestureController.onMediaNext()
+                                        MediaControlButton.PLAY_PAUSE -> gestureController.onMediaPlayPause()
+                                    }
+                                    if (handled) {
+                                        view.performHapticFeedback(android.view.HapticFeedbackConstants.CLOCK_TICK)
+                                    }
+                                } else if (gestureDuration < tapHoldDelayMs) {
+                                    if (gestureController.onTap()) {
+                                        view.performHapticFeedback(android.view.HapticFeedbackConstants.CLOCK_TICK)
+                                    }
                                 }
                             }
 
@@ -1514,41 +1674,213 @@ private fun DeXTouchpadSurface(
         contentAlignment = Alignment.Center
     ) {
         val normalizedRotation = GestureController.normalizeRotationDegrees(touchpadRotationDegrees)
-        Column(
-            horizontalAlignment = Alignment.CenterHorizontally,
-            modifier = if (normalizedRotation == 90 || normalizedRotation == 270) {
-                Modifier
-                    .rotateTouchpadLayout(normalizedRotation)
-                    .padding(horizontal = 24.dp, vertical = 16.dp)
-            } else {
-                Modifier
-                    .rotateTouchpadLayout(normalizedRotation)
-                    .padding(horizontal = 24.dp)
-            }
-        ) {
-            Text(
-                text = stringResource(R.string.touchpad_title),
-                color = Color(0xFF45475A),
-                fontSize = if (compactHint) 12.sp else 14.sp,
-                fontWeight = FontWeight.Medium
+        if (isMediaControlActive) {
+            val outerRadiusPx = computeMediaWheelOuterRadiusPx(
+                widthPx = constraints.maxWidth.toFloat(),
+                heightPx = constraints.maxHeight.toFloat(),
+                maxRadiusPx = with(density) { MEDIA_WHEEL_MAX_RADIUS_DP.dp.toPx() },
+                minMarginPx = with(density) { MEDIA_WHEEL_MIN_MARGIN_DP.dp.toPx() },
             )
-            if (!compactHint) {
-                Spacer(modifier = Modifier.height(6.dp))
+            MediaControlWheel(
+                outerRadiusPx = outerRadiusPx,
+                rotationDegrees = normalizedRotation,
+                pressedButton = pressedMediaButton,
+            )
+        } else {
+            Column(
+                horizontalAlignment = Alignment.CenterHorizontally,
+                modifier = if (normalizedRotation == 90 || normalizedRotation == 270) {
+                    Modifier
+                        .rotateTouchpadLayout(normalizedRotation)
+                        .padding(horizontal = 24.dp, vertical = 16.dp)
+                } else {
+                    Modifier
+                        .rotateTouchpadLayout(normalizedRotation)
+                        .padding(horizontal = 24.dp)
+                }
+            ) {
                 Text(
-                    text = stringResource(
-                        if (threeFingerGesturesEnabled) {
-                            R.string.touchpad_hint
-                        } else {
-                            R.string.touchpad_hint_no_three_finger
-                        }
-                    ),
-                    color = Color(0xFF313244),
-                    fontSize = 11.sp,
-                    lineHeight = 16.sp,
-                    textAlign = TextAlign.Center
+                    text = stringResource(R.string.touchpad_title),
+                    color = Color(0xFF45475A),
+                    fontSize = if (compactHint) 12.sp else 14.sp,
+                    fontWeight = FontWeight.Medium
                 )
+                if (!compactHint) {
+                    Spacer(modifier = Modifier.height(6.dp))
+                    Text(
+                        text = stringResource(
+                            if (threeFingerGesturesEnabled) {
+                                R.string.touchpad_hint
+                            } else {
+                                R.string.touchpad_hint_no_three_finger
+                            }
+                        ),
+                        color = Color(0xFF313244),
+                        fontSize = 11.sp,
+                        lineHeight = 16.sp,
+                        textAlign = TextAlign.Center
+                    )
+                }
             }
         }
+    }
+}
+
+@Composable
+private fun MediaControlWheel(
+    outerRadiusPx: Float,
+    rotationDegrees: Int,
+    pressedButton: MediaControlButton?,
+) {
+    if (outerRadiusPx <= 0f) return
+    val density = LocalDensity.current
+    val outerRadiusDp = with(density) { outerRadiusPx.toDp() }
+    val diameterDp = outerRadiusDp * 2f
+    val ringMidRadiusDp = outerRadiusDp * ((1f + MEDIA_WHEEL_INNER_RADIUS_RATIO) * 0.5f)
+    val iconSizeDp = (outerRadiusDp * 0.22f).coerceIn(16.dp, 26.dp)
+    val centerIconSizeDp = (outerRadiusDp * 0.24f).coerceIn(18.dp, 28.dp)
+
+    val activeTint = Color(0xFF89B4FA)
+    val idleTint = Color(0xFF7F849C)
+
+    Box(
+        modifier = Modifier
+            .size(diameterDp)
+            .graphicsLayer { rotationZ = rotationDegrees.toFloat() },
+        contentAlignment = Alignment.Center,
+    ) {
+        Canvas(modifier = Modifier.fillMaxSize()) {
+            val strokePx = 1.5.dp.toPx()
+            val dividerStrokePx = 1.2.dp.toPx()
+            val rOuter = (size.minDimension * 0.5f) - (strokePx * 0.5f)
+            if (rOuter <= 0f) return@Canvas
+            val rInner = rOuter * MEDIA_WHEEL_INNER_RADIUS_RATIO
+            val center = Offset(size.width * 0.5f, size.height * 0.5f)
+
+            drawCircle(
+                color = Color(0xFF07070C),
+                radius = rOuter,
+                center = center,
+            )
+
+            val sectorStartAngle: Float? = when (pressedButton) {
+                MediaControlButton.VOLUME_UP -> -135f
+                MediaControlButton.NEXT -> -45f
+                MediaControlButton.VOLUME_DOWN -> 45f
+                MediaControlButton.PREVIOUS -> 135f
+                else -> null
+            }
+
+            val sectorPath = if (sectorStartAngle != null) {
+                val outerRect = Rect(center = center, radius = rOuter)
+                val innerRect = Rect(center = center, radius = rInner)
+                Path().apply {
+                    arcTo(
+                        rect = outerRect,
+                        startAngleDegrees = sectorStartAngle,
+                        sweepAngleDegrees = 90f,
+                        forceMoveTo = true,
+                    )
+                    arcTo(
+                        rect = innerRect,
+                        startAngleDegrees = sectorStartAngle + 90f,
+                        sweepAngleDegrees = -90f,
+                        forceMoveTo = false,
+                    )
+                    close()
+                }
+            } else {
+                null
+            }
+
+            if (sectorPath != null) {
+                drawPath(path = sectorPath, color = Color(0x2689B4FA))
+            }
+
+            val isCenterPressed = pressedButton == MediaControlButton.PLAY_PAUSE
+            drawCircle(
+                color = if (isCenterPressed) Color(0x2689B4FA) else Color(0xFF0C0C14),
+                radius = rInner,
+                center = center,
+            )
+
+            val diag = 0.70710677f
+            val signs = arrayOf(
+                1f to 1f,
+                -1f to 1f,
+                -1f to -1f,
+                1f to -1f,
+            )
+            for ((sx, sy) in signs) {
+                drawLine(
+                    color = Color(0xFF1E1E2E),
+                    start = Offset(center.x + sx * diag * rInner, center.y + sy * diag * rInner),
+                    end = Offset(center.x + sx * diag * rOuter, center.y + sy * diag * rOuter),
+                    strokeWidth = dividerStrokePx,
+                )
+            }
+
+            drawCircle(
+                color = Color(0xFF232436),
+                radius = rOuter,
+                center = center,
+                style = Stroke(width = strokePx),
+            )
+
+            if (sectorPath != null) {
+                drawPath(
+                    path = sectorPath,
+                    color = Color(0xFF89B4FA),
+                    style = Stroke(width = strokePx),
+                )
+            }
+
+            drawCircle(
+                color = if (isCenterPressed) Color(0xFF89B4FA) else Color(0xFF282A3E),
+                radius = rInner,
+                center = center,
+                style = Stroke(width = strokePx),
+            )
+        }
+
+        Icon(
+            painter = painterResource(R.drawable.ic_media_volume_up),
+            contentDescription = stringResource(R.string.cd_volume_up),
+            modifier = Modifier
+                .offset(y = -ringMidRadiusDp)
+                .size(iconSizeDp),
+            tint = if (pressedButton == MediaControlButton.VOLUME_UP) activeTint else idleTint,
+        )
+        Icon(
+            painter = painterResource(R.drawable.ic_media_volume_down),
+            contentDescription = stringResource(R.string.cd_volume_down),
+            modifier = Modifier
+                .offset(y = ringMidRadiusDp)
+                .size(iconSizeDp),
+            tint = if (pressedButton == MediaControlButton.VOLUME_DOWN) activeTint else idleTint,
+        )
+        Icon(
+            painter = painterResource(R.drawable.ic_media_previous),
+            contentDescription = stringResource(R.string.cd_media_previous),
+            modifier = Modifier
+                .offset(x = -ringMidRadiusDp)
+                .size(iconSizeDp),
+            tint = if (pressedButton == MediaControlButton.PREVIOUS) activeTint else idleTint,
+        )
+        Icon(
+            painter = painterResource(R.drawable.ic_media_next),
+            contentDescription = stringResource(R.string.cd_media_next),
+            modifier = Modifier
+                .offset(x = ringMidRadiusDp)
+                .size(iconSizeDp),
+            tint = if (pressedButton == MediaControlButton.NEXT) activeTint else idleTint,
+        )
+        Icon(
+            painter = painterResource(R.drawable.ic_media_play_pause),
+            contentDescription = stringResource(R.string.cd_media_play_pause),
+            modifier = Modifier.size(centerIconSizeDp),
+            tint = if (pressedButton == MediaControlButton.PLAY_PAUSE) activeTint else idleTint,
+        )
     }
 }
 
