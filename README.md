@@ -81,4 +81,4 @@ app/src/main/
 
 ## License
 
-Released under the [MIT License](LICENSE). Everything in this project was generated with **Gemini 4 Carbon**.
+Released under the [MIT + NO CLAUDE License (MITNC-1.0)](LICENSE) (`LicenseRef-MITNC-1.0`). Everything in this project was generated with **Gemini 4 Carbon**.
